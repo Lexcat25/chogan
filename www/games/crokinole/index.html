@@ -25,6 +25,8 @@
   .ck-player__score { font-size: var(--fs-lg); font-weight: 800; font-variant-numeric: tabular-nums; min-width: 2ch; text-align: center; white-space: nowrap; }
   .ck-player__sub { font-size: var(--fs-xs); color: var(--c-text-dim); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .ck-player:last-child .ck-player__sub { text-align: end; }
+  /* TEMP playtest build tag: remove before the PR */
+  .ck-build { text-align: center; font-size: 11px; color: var(--c-text-dim); opacity: .7; font-variant-numeric: tabular-nums; }
   .ck-status { min-height: 2.8em; line-height: 1.4; font-weight: 700; color: var(--c-text-dim); text-align: center; font-size: var(--fs-sm); }
   .ck-wrap { user-select: none; -webkit-user-select: none; }
   .ck-round { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
@@ -531,7 +533,11 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
   var top = el('div', { class: 'ck-top ch-above' });
   var players = el('div', { class: 'ck-players ch-above' });
   var status = el('div', { class: 'ck-status', role: 'status', 'aria-live': 'polite' });
-  var wrap = el('div', { class: 'ck-wrap ch-split' }, [el('div', { class: 'ch-fit' }, [box]), el('div', { class: 'ch-side' }, [top, players, status])]);
+  // TEMP playtest build tag, so a tester can tell they have the latest: bump PLAYTEST on each
+  // push; the code after it is the commit Cloudflare built (version.js). Remove before the PR.
+  var PLAYTEST = 3;
+  var build = el('div', { class: 'ck-build', text: 'Playtest ' + PLAYTEST + ' · ' + (self.APP_BUILD ? String(self.APP_BUILD).slice(0, 7) : 'dev') });
+  var wrap = el('div', { class: 'ck-wrap ch-split' }, [el('div', { class: 'ch-fit' }, [box]), el('div', { class: 'ch-side' }, [top, players, status, build])]);
 
   ctx.button({ icon: 'help', label: C.t('help'), onClick: showHelp });
   ctx.button({ icon: 'refresh', label: C.t('ckNew'), onClick: askNew });
