@@ -4588,6 +4588,48 @@
       "added": "2026-12-01",
       "updated": "2026-12-01",
       "files": []
+    },
+    {
+      "id": "crokinole",
+      "cat": "skill",
+      "people": 2,
+      "name": {
+        "fa": "کروکینول",
+        "en": "Crokinole",
+        "pl": "Crokinole",
+        "fr": "Crokinole",
+        "ar": "كروكينول",
+        "hi": "क्रोकिनोल",
+        "ru": "Крокинол",
+        "pt": "Crokinole",
+        "it": "Crokinole",
+        "el": "Κροκινόλ",
+        "zh": "弹盘棋",
+        "de": "Crokinole",
+        "es": "Crokinole"
+      },
+      "summary": {
+        "fa": "مهره‌ها را روی صفحه‌ی گرد به سمت وسط بزن، مهره‌های حریف را بیرون بینداز و بیست بگیر.",
+        "en": "Flick discs toward the middle of a round board, knock theirs off and sink a 20.",
+        "pl": "Pstrykaj krążki ku środkowi okrągłej planszy, zbijaj krążki rywala i trafiaj w 20.",
+        "fr": "Pichenette tes palets vers le centre du plateau rond, éjecte ceux d’en face et vise le 20.",
+        "ar": "انقر الأقراص نحو وسط اللوح الدائري، أخرج أقراص خصمك وأصب الـ20.",
+        "hi": "गोल बोर्ड के बीच की ओर गोटियाँ उछालें, विरोधी की गोटियाँ बाहर करें और 20 मारें।",
+        "ru": "Щелчком отправляй шайбы к центру круглой доски, выбивай чужие и попадай в 20.",
+        "pt": "Dê petelecos nos discos rumo ao centro do tabuleiro redondo, tire os do rival e acerte o 20.",
+        "it": "Lancia i dischi verso il centro della tavola rotonda, butta fuori quelli avversari e centra il 20.",
+        "el": "Τίναξε τους δίσκους προς το κέντρο του στρογγυλού ταμπλό, βγάλε έξω του αντιπάλου και πέτυχε το 20.",
+        "zh": "把棋子弹向圆盘中心，撞走对手的棋子，争取打进20分洞。",
+        "de": "Schnipp Scheiben zur Mitte des runden Bretts, stoß die anderen herunter und triff die 20.",
+        "es": "Lanza fichas hacia el centro del tablero redondo, saca las del rival y mete un 20."
+      },
+      "path": "games/crokinole/index.html",
+      "icon": "games/crokinole/icon.svg",
+      "color": "#5E080D",
+      "soft": "#F4E6E6",
+      "added": "2026-12-02",
+      "updated": "2026-12-02",
+      "files": []
     }
   ]
 }

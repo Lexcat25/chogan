@@ -1,0 +1,1018 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#FBF6EF">
+<title>کروکینول — چوگان</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../lib/chogan.css">
+<script src="../../lib/early.js"></script>
+<style>
+  .ck-wrap > .ch-fit { --fit-ar: 1; }
+  .ch-fit > .ck-box { width: 100%; height: 100%; display: flex; justify-content: center; align-items: center; }
+  .ck-canvas { display: block; touch-action: none; border-radius: 50%; direction: ltr; user-select: none; -webkit-user-select: none; }
+  .ck-top { display: flex; justify-content: center; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+  .ck-players { display: flex; justify-content: space-between; gap: var(--s-2); width: 100%; max-width: 420px; direction: ltr; }
+  .ck-player { flex: 1; display: flex; flex-direction: column; gap: 2px; padding: 6px 10px; border-radius: var(--r-md); background: var(--c-surface-2); min-width: 0; border: 2px solid transparent; }
+  .ck-player.is-on { border-color: var(--game); }
+  .ck-player__row { display: flex; align-items: center; gap: var(--s-2); min-width: 0; font-weight: 700; }
+  .ck-player:last-child .ck-player__row { flex-direction: row-reverse; }
+  .ck-player__dot--dark { box-shadow: 0 0 0 1.5px rgba(255,255,255,.35); }
+  .ck-player__dot { width: 16px; height: 16px; border-radius: 50%; flex: none; border: 2px solid rgba(0,0,0,.3); box-sizing: border-box; }
+  .ck-player__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 0 auto; text-align: start; }
+  .ck-player:last-child .ck-player__name { text-align: end; }
+  .ck-player__score { font-size: var(--fs-lg); font-weight: 800; font-variant-numeric: tabular-nums; min-width: 2ch; text-align: center; white-space: nowrap; }
+  .ck-player__sub { font-size: var(--fs-xs); color: var(--c-text-dim); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ck-player:last-child .ck-player__sub { text-align: end; }
+  .ck-status { min-height: 2.8em; line-height: 1.4; font-weight: 700; color: var(--c-text-dim); text-align: center; font-size: var(--fs-sm); }
+  .ck-wrap { user-select: none; -webkit-user-select: none; }
+  .ck-round { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  .ck-round td, .ck-round th { padding: 6px 4px; text-align: center; }
+  .ck-round th { font-weight: 700; color: var(--c-text-dim); font-size: var(--fs-sm); }
+  .ck-round td:first-child, .ck-round th:first-child { text-align: start; }
+  .ck-round tr.ck-total td { font-weight: 800; border-top: 1px solid var(--c-line, rgba(0,0,0,.12)); }
+</style>
+</head>
+<body>
+<script src="../../version.js"></script>
+<script src="../../lib/chogan.js"></script>
+<script src="../../lib/cue.js"></script>
+<script>
+/* ==== ENGINE START ==== */
+/* Crokinole on top of the shared table physics in lib/cue.js. The board is round and seen
+   from above, its centre at (0, 0), in tenths of an inch: the playing surface runs out to
+   R_EDGE, past which a disc falls into the ditch. Three rings score 5, 10 and 15; eight
+   pegs stand on the 15 line; the 20 hole is in the middle. cue.js moves the discs and makes
+   them collide (no straight boards at all), and step() adds the pegs, the ditch and the hole,
+   the way Carrom adds its pockets. Side 0 shoots from the bottom quarter, side 1 from the
+   top. A board at rest is plain data, so it saves as is and the bot tries shots on copies. */
+function CrokinoleEngineFactory(Cue) {
+  'use strict';
+  Cue = Cue || (typeof self !== 'undefined' && self.ChoganCue) || null;
+  if (!Cue) throw new Error('lib/cue.js is not loaded');
+
+  // the board (real proportions: a 26 inch playing surface, rings at 4, 8 and 12 inches)
+  var R_EDGE = 130, R5 = 120, R10 = 80, R15 = 40, R_HOLE = 6.9, RD = 6.25, RP = 2.5;
+  // a disc drops into the 20 when its centre comes this near the middle, slower than HOLE_VMAX
+  var HOLE_CAP = 4.2, HOLE_VMAX = 260;
+  // pegs are rubber: they give back less than a disc does
+  var PEG_E = 0.55, PEG_SLIDE = 0.96;
+  var DISCS = 12, TARGET = 100, MAX_ROUNDS = 20;
+  // each side shoots from a quarter of the shooting line, centred on HOME; the disc's centre
+  // stays ARC_IN either side of it so the whole disc is inside the quarter
+  var HOME = [Math.PI / 2, -Math.PI / 2];
+  var ARC_IN = Math.PI / 4 - Math.asin(RD / R5);
+  var T = Cue.walls({ segs: [], length: 2 * R_EDGE, width: 2 * R_EDGE, radius: RD, ball: 0.92, rollA: 60, rollB: 1.0, minSpeed: 4, maxSpeed: 520 });
+  // a pull this long (board units) is a full shot
+  var PULL = 60;
+  var PEGS = [];
+  for (var pi = 0; pi < 8; pi++) PEGS.push({ x: Math.cos(pi * Math.PI / 4) * R15, y: Math.sin(pi * Math.PI / 4) * R15 });
+
+  function wrap(a) { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; }
+  // where a side's disc stands for u in -1..1 along its quarter
+  function at(t, u) {
+    u = Math.max(-1, Math.min(1, u));
+    var a = HOME[t] - u * ARC_IN;
+    return { x: Math.cos(a) * R5, y: Math.sin(a) * R5, u: u };
+  }
+  // the u nearest a point on the board, for a finger sliding the disc
+  function uOf(t, x, y) { return Math.max(-1, Math.min(1, wrap(HOME[t] - Math.atan2(y, x)) / ARC_IN)); }
+
+  function disc(id, x, y) { return { id: id, x: x, y: y, vx: 0, vy: 0, inPlay: true, r: RD, m: 1 }; }
+  function newRound(M) {
+    M.b = []; M.left = [DISCS, DISCS]; M.tw = [0, 0]; M.gutter = [];
+    M.turn = M.first; M.pos = [0, 0];
+  }
+  function board() {
+    var M = { b: [], side: {}, next: 1, first: 0, turn: 0, left: [DISCS, DISCS], tw: [0, 0], gutter: [], score: [0, 0], round: 1, rounds: [], shots: 0, pos: [0, 0], over: false, winner: -1, draw: false };
+    newRound(M);
+    return M;
+  }
+  function sideOf(M, id) { return M.side[id] === undefined ? -1 : M.side[id]; }
+  function onBoard(M, t) { var n = 0; for (var i = 0; i < M.b.length; i++) if (M.b[i].inPlay && sideOf(M, M.b[i].id) === t) n++; return n; }
+
+  // May the side on turn put its disc at u, clear of every disc on the board?
+  function canPlace(M, u) {
+    var p = at(M.turn, u), rr = 4 * RD * RD;
+    for (var i = 0; i < M.b.length; i++) {
+      var b = M.b[i];
+      if (!b.inPlay) continue;
+      var dx = b.x - p.x, dy = b.y - p.y;
+      if (dx * dx + dy * dy < rr) return false;
+    }
+    return true;
+  }
+  // the free spot nearest u, or u itself if the whole quarter is covered
+  function freeU(M, u) {
+    u = Math.max(-1, Math.min(1, u));
+    for (var d = 0; d <= 2; d += 0.01) {
+      if (u - d >= -1 && canPlace(M, u - d)) return u - d;
+      if (u + d <= 1 && canPlace(M, u + d)) return u + d;
+    }
+    return u;
+  }
+
+  function powerOf(pull) { return Math.max(0, Math.min(1, pull / PULL)); }
+  // A finger that grabbed the disc on u has moved (dx, dy) board units: is it sliding the
+  // disc along the line or pulling it back to shoot? Every useful shot goes inward, so its
+  // pull takes the finger OUT past the line; a slide keeps the finger on the line, drifting a
+  // little. Pulled out GESTURE_OUT, at least GESTURE_STEEP times as far out as sideways (a pull
+  // within ~55 degrees of straight back, so cut shots count), is a shot; along the line by
+  // GESTURE_ALONG, drifting up to ~35 degrees, is a slide, and so is a pull inward (that would
+  // only shoot into your own ditch). null: not sure yet, wait for more movement.
+  var GESTURE_OUT = 8, GESTURE_ALONG = 10, GESTURE_STEEP = 0.7;
+  function gesture(t, u, dx, dy) {
+    var p = at(t, u), rx = p.x / R5, ry = p.y / R5;
+    var out = dx * rx + dy * ry, along = Math.abs(-dx * ry + dy * rx);
+    if (out >= GESTURE_OUT && out >= along * GESTURE_STEEP) return 'aim';
+    if (out <= -GESTURE_OUT) return 'slide';
+    if (along >= GESTURE_ALONG && out < along * GESTURE_STEEP) return 'slide';
+    return null;
+  }
+  // A shot: a new disc leaves from u on the shooter's quarter. s.touched collects every disc
+  // the shot disc reached, directly or through others: the must-hit rule reads it.
+  function shoot(M, u, angle, power) {
+    if (M.over || M.left[M.turn] <= 0 || !canPlace(M, u)) return null;
+    var p = at(M.turn, u), id = M.next++, me = M.turn;
+    M.side[id] = me;
+    M.pos[me] = p.u;
+    var opp = false;
+    for (var i = 0; i < M.b.length; i++) if (M.b[i].inPlay && sideOf(M, M.b[i].id) === 1 - me) opp = true;
+    var s = Cue.start(T, M.b.concat([disc(id, p.x, p.y)]), { angle: angle, power: power }, id);
+    s.by = me; s.cid = id; s.u = p.u; s.oppAtStart = opp;
+    s.touched = {}; s.touched[id] = true;
+    s.drops = []; s.out = []; s.pegHits = 0; s.side = M.side;
+    return s;
+  }
+  // One physics step, then the pegs, the ditch and the 20. Returns true while anything
+  // moves. s.drops / s.out / s.pegHits of this step are for the page's sounds.
+  function step(s) {
+    Cue.tick(s);
+    var B = s.balls, i, j, b, k, more = false;
+    s.stepDrops = []; s.stepOut = []; s.stepPegs = 0;
+    for (i = 0; i < B.length; i++) {
+      b = B[i];
+      if (!b.inPlay) continue;
+      for (k = 0; k < PEGS.length; k++) {
+        var P = PEGS[k], dx = b.x - P.x, dy = b.y - P.y, dd = dx * dx + dy * dy, rr = RD + RP;
+        if (dd >= rr * rr || dd < 1e-12) continue;
+        var dl = Math.sqrt(dd), nx = dx / dl, ny = dy / dl;
+        b.x = P.x + nx * rr; b.y = P.y + ny * rr;
+        var vn = b.vx * nx + b.vy * ny;
+        if (vn < 0) {
+          var tx = b.vx - vn * nx, ty = b.vy - vn * ny;
+          b.vx = tx * PEG_SLIDE - vn * PEG_E * nx;
+          b.vy = ty * PEG_SLIDE - vn * PEG_E * ny;
+          s.pegHits++; s.stepPegs++;
+        }
+      }
+      var d2 = b.x * b.x + b.y * b.y;
+      if (d2 > R_EDGE * R_EDGE) {
+        b.inPlay = false; b.vx = 0; b.vy = 0;
+        s.out.push(b.id); s.stepOut.push({ id: b.id, x: b.x, y: b.y });
+        continue;
+      }
+      if (d2 < HOLE_CAP * HOLE_CAP && Math.sqrt(b.vx * b.vx + b.vy * b.vy) < HOLE_VMAX) {
+        b.inPlay = false; b.vx = 0; b.vy = 0;
+        s.drops.push(b.id); s.stepDrops.push({ id: b.id, x: b.x, y: b.y });
+      }
+    }
+    // contacts: cue.js leaves two discs that met exactly touching, so a touching pair with
+    // one of them moving met in this step; the touched set spreads along the chain
+    for (i = 0; i < B.length; i++) {
+      b = B[i];
+      if (!b.inPlay) continue;
+      for (j = i + 1; j < B.length; j++) {
+        var o = B[j];
+        if (!o.inPlay || (s.touched[b.id] && s.touched[o.id]) || (!s.touched[b.id] && !s.touched[o.id])) continue;
+        if (b.vx === 0 && b.vy === 0 && o.vx === 0 && o.vy === 0) continue;
+        var ex = o.x - b.x, ey = o.y - b.y, lim = 2 * RD + 0.08;
+        if (ex * ex + ey * ey <= lim * lim) { s.touched[b.id] = true; s.touched[o.id] = true; }
+      }
+    }
+    for (i = 0; i < B.length; i++) if (B[i].inPlay && (B[i].vx !== 0 || B[i].vy !== 0)) more = true;
+    if (s.ticks >= Cue.MAX_TICKS) more = false;
+    if (!more) for (i = 0; i < B.length; i++) { B[i].vx = 0; B[i].vy = 0; }
+    s.moving = more;
+    return more;
+  }
+  function run(s) { while (step(s)) { /* the same steps the page animates */ } return s; }
+
+  function dist(b) { return Math.sqrt(b.x * b.x + b.y * b.y); }
+  // A disc scores the ring it lies wholly inside; touching a line scores the lower ring
+  function zone(b) {
+    var d = dist(b) + RD;
+    if (d <= R15) return 15;
+    if (d <= R10) return 10;
+    if (d <= R5) return 5;
+    return 0;
+  }
+  // points on the board right now, 20s included
+  function points(M) {
+    var p = [M.tw[0] * 20, M.tw[1] * 20];
+    for (var i = 0; i < M.b.length; i++) {
+      var b = M.b[i], t = sideOf(M, b.id);
+      if (b.inPlay && t >= 0) p[t] += zone(b);
+    }
+    return p;
+  }
+  function gutterAt(M, id, x, y) { M.gutter.push({ side: sideOf(M, id), a: Math.atan2(y, x) }); }
+
+  // The shot is over. The rules, as in club play:
+  // - if any of the other side's discs was on the board, the shot must touch one, directly
+  //   or through other discs; a miss takes off the shot disc and every disc of the shooter's
+  //   it moved, and none of the shooter's 20s from that shot count
+  // - on an empty board the shot disc must end in or touching the 15 ring (or drop in the 20)
+  // - a disc in the 20 scores 20 for its side at once, whoever knocked it in
+  // - a disc resting wholly outside the shooting line comes off; one in the ditch is off
+  function settle(M, s) {
+    var me = s.by, op = 1 - me, B = s.balls, i, b;
+    var ev = { by: me, foul: false, short: false, twenties: [0, 0], lost: [], hitOpp: false, open: !s.oppAtStart, removed: 0 };
+    M.shots++;
+    for (var id in s.touched) if (s.touched[id] && sideOf(M, +id) === op) ev.hitOpp = true;
+    if (s.oppAtStart && !ev.hitOpp) ev.foul = true;
+    var dropped = {};
+    s.drops.forEach(function (id) { dropped[id] = true; });
+    s.out.forEach(function (id) { var o = null; for (var q = 0; q < B.length; q++) if (B[q].id === id) o = B[q]; if (o) gutterAt(M, id, o.x, o.y); });
+    s.drops.forEach(function (id) {
+      var t = sideOf(M, id);
+      if (ev.foul && t === me) return;
+      M.tw[t]++; ev.twenties[t]++;
+    });
+    if (ev.foul) {
+      for (i = 0; i < B.length; i++) {
+        b = B[i];
+        if (b.inPlay && sideOf(M, b.id) === me && s.touched[b.id]) { b.inPlay = false; gutterAt(M, b.id, b.x, b.y); ev.removed++; }
+      }
+    } else if (!s.oppAtStart && !dropped[s.cid]) {
+      for (i = 0; i < B.length; i++) {
+        b = B[i];
+        if (b.id === s.cid && b.inPlay && dist(b) - RD > R15) { b.inPlay = false; gutterAt(M, b.id, b.x, b.y); ev.short = true; ev.removed++; }
+      }
+    }
+    for (i = 0; i < B.length; i++) {
+      b = B[i];
+      if (b.inPlay && dist(b) - RD > R5) { b.inPlay = false; gutterAt(M, b.id, b.x, b.y); ev.removed++; }
+    }
+    M.b = [];
+    for (i = 0; i < B.length; i++) if (B[i].inPlay) M.b.push(disc(B[i].id, B[i].x, B[i].y));
+    M.left[me]--;
+    M.turn = M.left[op] > 0 ? op : me;
+    ev.twenty = ev.twenties[0] + ev.twenties[1];
+    return ev;
+  }
+  function roundDone(M) { return M.left[0] <= 0 && M.left[1] <= 0; }
+  // Once both sides have shot every disc: only the round's winner scores, the difference.
+  // First to TARGET wins; a game that runs past MAX_ROUNDS goes to whoever leads.
+  function endRound(M) {
+    if (M.over || !roundDone(M)) return null;
+    var p = points(M), add = [0, 0], w = p[0] === p[1] ? -1 : (p[0] > p[1] ? 0 : 1);
+    if (w >= 0) { add[w] = Math.abs(p[0] - p[1]); M.score[w] += add[w]; }
+    var rec = { round: M.round, p: p, add: add, winner: w, tw: M.tw.slice() };
+    M.rounds.push(rec);
+    if (M.score[0] >= TARGET || M.score[1] >= TARGET) { M.over = true; M.winner = M.score[0] >= TARGET ? 0 : 1; }
+    else if (M.round >= MAX_ROUNDS) {
+      M.over = true;
+      if (M.score[0] === M.score[1]) M.draw = true; else M.winner = M.score[0] > M.score[1] ? 0 : 1;
+    } else {
+      M.round++; M.first = 1 - M.first; newRound(M);
+    }
+    return rec;
+  }
+
+  // Where a shot from (x, y) at this angle first meets a disc or a peg: the page draws the
+  // aim line from it and the bot aims with the same geometry
+  function ray(M, x, y, angle) {
+    var dx = Math.cos(angle), dy = Math.sin(angle), best = Infinity, hit = null, peg = false;
+    function test(cx, cy, rr, what, isPeg) {
+      var ox = cx - x, oy = cy - y, along = ox * dx + oy * dy;
+      if (along <= 0) return;
+      var perp2 = ox * ox + oy * oy - along * along;
+      if (perp2 >= rr * rr) return;
+      var t = along - Math.sqrt(rr * rr - perp2);
+      if (t < best && t >= -1e-9) { best = t; hit = what; peg = isPeg; }
+    }
+    for (var i = 0; i < M.b.length; i++) if (M.b[i].inPlay) test(M.b[i].x, M.b[i].y, 2 * RD, M.b[i], false);
+    for (var k = 0; k < PEGS.length; k++) test(PEGS[k].x, PEGS[k].y, RD + RP, PEGS[k], true);
+    // out to the edge of the board
+    var bq = x * dx + y * dy, cq = x * x + y * y - R_EDGE * R_EDGE, te = -bq + Math.sqrt(Math.max(0, bq * bq - cq));
+    if (hit && best <= te) {
+      var gx = x + dx * best, gy = y + dy * best;
+      return { id: peg ? null : hit.id, peg: peg, t: best, x: gx, y: gy, obj: Math.atan2(hit.y - gy, hit.x - gx) };
+    }
+    return { id: null, peg: false, t: te, x: x + dx * te, y: y + dy * te };
+  }
+
+  /* ------------------------------------------------------------------ bot */
+
+  // Distance a disc slides from speed v, from the friction law in cue.js, and the power
+  // that slides it d units
+  function slide(v) { var a = T.rollA, b = T.rollB; return v / b - a / (b * b) * Math.log(1 + b * v / a); }
+  function powerFor(d) {
+    if (slide(Cue.speedOf(T, 1)) <= d) return 1;
+    var lo = 0, hi = 1;
+    for (var i = 0; i < 30; i++) { var mid = (lo + hi) / 2; if (slide(Cue.speedOf(T, mid)) < d) lo = mid; else hi = mid; }
+    return hi;
+  }
+  var LEVELS = {
+    easy: { xs: 4, opp: 2, spread: [0], aimSd: 0.03, powSd: 0.12 },
+    medium: { xs: 6, opp: 4, spread: [-0.02, 0, 0.02], aimSd: 0.012, powSd: 0.05 },
+    hard: { xs: 9, opp: 7, spread: [-0.03, -0.012, 0, 0.012, 0.03], aimSd: 0.004, powSd: 0.02 }
+  };
+  function copy(M) {
+    var side = {}; for (var k in M.side) side[k] = M.side[k];
+    return {
+      b: M.b.map(function (b) { return disc(b.id, b.x, b.y); }), side: side, next: M.next, first: M.first, turn: M.turn,
+      left: M.left.slice(), tw: M.tw.slice(), gutter: M.gutter.slice(), score: M.score.slice(), round: M.round,
+      rounds: M.rounds.slice(), shots: M.shots, pos: M.pos.slice(), over: M.over, winner: M.winner, draw: M.draw
+    };
+  }
+  // the shots worth trying for the side on turn: on an empty board, at the middle from
+  // several spots; otherwise also straight at each of the other side's best discs, firm
+  // (to take it off) and soft (to hit and stay)
+  function candidates(M, lv) {
+    var t = M.turn, out = [], targets = [];
+    for (var i = 0; i < M.b.length; i++) if (M.b[i].inPlay && sideOf(M, M.b[i].id) === 1 - t) targets.push(M.b[i]);
+    targets.sort(function (a, b) { return zone(b) - zone(a) || dist(a) - dist(b); });
+    targets = targets.slice(0, lv.opp);
+    for (var j = 0; j < lv.xs; j++) {
+      var u = lv.xs === 1 ? 0 : -0.92 + 1.84 * j / (lv.xs - 1);
+      if (!canPlace(M, u)) u = freeU(M, u);
+      if (!canPlace(M, u)) continue;
+      var p = at(t, u);
+      targets.forEach(function (o) {
+        var a = Math.atan2(o.y - p.y, o.x - p.x), d = Math.hypot(o.x - p.x, o.y - p.y);
+        out.push({ u: u, angle: a, power: powerFor(d + 110) }, { u: u, angle: a, power: powerFor(d + 20) });
+      });
+      var ac = Math.atan2(-p.y, -p.x), dc = Math.hypot(p.x, p.y);
+      lv.spread.forEach(function (da) {
+        out.push({ u: u, angle: ac + da, power: powerFor(dc) }, { u: u, angle: ac + da, power: powerFor(dc - 22) });
+      });
+    }
+    return out;
+  }
+  // a shot's worth: the board points it leaves the shooter ahead by, a 20 counted as made
+  function judge(M, c) {
+    var me = M.turn, N = copy(M), s = shoot(N, c.u, c.angle, c.power);
+    if (!s) return -1e9;
+    run(s);
+    var ev = settle(N, s), p = points(N), v = p[me] - p[1 - me];
+    if (ev.foul) v -= 4;
+    // a little for discs of ours tucked near the middle, where they are hard to reach
+    for (var i = 0; i < N.b.length; i++) if (sideOf(N, N.b[i].id) === me) v += Math.max(0, 1 - dist(N.b[i]) / R10) * 0.6;
+    return v;
+  }
+  function noisy(c, lv, rnd) {
+    var g = function () { return (rnd() + rnd() + rnd() - 1.5) * 2; };
+    return { u: c.u, angle: c.angle + g() * lv.aimSd, power: Math.max(0.08, Math.min(1, c.power * (1 + g() * lv.powSd))) };
+  }
+  // The bot's shot for the side on turn: every candidate is played to rest on a copy of the
+  // board and the best kept, then aimed with the level's own unsteadiness
+  function choose(M, level, rnd) {
+    var lv = LEVELS[level] || LEVELS.medium, list = candidates(M, lv), best = null, bv = -Infinity;
+    if (!list.length) { var u = freeU(M, 0), p = at(M.turn, u); return noisy({ u: u, angle: Math.atan2(-p.y, -p.x), power: powerFor(R5) }, lv, rnd); }
+    for (var k = 0; k < list.length; k++) {
+      var v = judge(M, list[k]) + rnd() * 0.3;
+      if (v > bv) { bv = v; best = list[k]; }
+    }
+    return noisy(best, lv, rnd);
+  }
+
+  /* ---------------------------------------------------------------- saves */
+
+  // Saved only at rest, between shots
+  function snapshot(M) {
+    return {
+      b: M.b.map(function (b) { return [b.id, b.x, b.y, sideOf(M, b.id)]; }), next: M.next, first: M.first, turn: M.turn,
+      left: M.left.slice(), tw: M.tw.slice(), gutter: M.gutter.map(function (g) { return [g.side, g.a]; }),
+      score: M.score.slice(), round: M.round, rounds: M.rounds, shots: M.shots, pos: M.pos.slice()
+    };
+  }
+  function pair(a, ok) { return Array.isArray(a) && a.length === 2 && a.every(ok); }
+  function restore(o) {
+    if (!o || typeof o !== 'object') return null;
+    var int = function (v) { return v === (v | 0); };
+    if (!int(o.next) || o.next < 1 || [0, 1].indexOf(o.turn) < 0 || [0, 1].indexOf(o.first) < 0) return null;
+    if (!pair(o.left, function (v) { return int(v) && v >= 0 && v <= DISCS; }) || (o.left[0] === 0 && o.left[1] === 0)) return null;
+    if (!pair(o.tw, function (v) { return int(v) && v >= 0 && v <= DISCS; })) return null;
+    if (!pair(o.score, function (v) { return int(v) && v >= 0 && v < TARGET; })) return null;
+    if (!pair(o.pos, function (v) { return typeof v === 'number' && v >= -1 && v <= 1; })) return null;
+    if (!int(o.round) || o.round < 1 || o.round > MAX_ROUNDS || !int(o.shots) || o.shots < 0 || !Array.isArray(o.rounds)) return null;
+    if (!Array.isArray(o.b) || o.b.length > 2 * DISCS || !Array.isArray(o.gutter)) return null;
+    var M = board(), seen = {};
+    M.next = o.next; M.first = o.first; M.turn = o.turn; M.left = o.left.slice(); M.tw = o.tw.slice();
+    M.score = o.score.slice(); M.round = o.round; M.rounds = o.rounds.slice(); M.shots = o.shots; M.pos = o.pos.slice();
+    for (var i = 0; i < o.b.length; i++) {
+      var q = o.b[i];
+      if (!Array.isArray(q) || q.length !== 4 || !int(q[0]) || q[0] < 1 || q[0] >= o.next || seen[q[0]] || [0, 1].indexOf(q[3]) < 0) return null;
+      if (typeof q[1] !== 'number' || typeof q[2] !== 'number' || !isFinite(q[1]) || !isFinite(q[2]) || Math.hypot(q[1], q[2]) - RD > R5 + 1e-6) return null;
+      seen[q[0]] = true; M.side[q[0]] = q[3]; M.b.push(disc(q[0], q[1], q[2]));
+    }
+    for (var g = 0; g < o.gutter.length; g++) {
+      var e = o.gutter[g];
+      if (!Array.isArray(e) || [0, 1].indexOf(e[0]) < 0 || typeof e[1] !== 'number') return null;
+      M.gutter.push({ side: e[0], a: e[1] });
+    }
+    if (M.left[M.turn] <= 0) return null;
+    return M;
+  }
+
+  return {
+    Cue: Cue, T: T, R_EDGE: R_EDGE, R5: R5, R10: R10, R15: R15, R_HOLE: R_HOLE, RD: RD, RP: RP, HOLE_CAP: HOLE_CAP, HOLE_VMAX: HOLE_VMAX,
+    PEGS: PEGS, HOME: HOME, ARC_IN: ARC_IN, PULL: PULL, DISCS: DISCS, TARGET: TARGET, MAX_ROUNDS: MAX_ROUNDS, LEVELS: LEVELS,
+    at: at, uOf: uOf, board: board, sideOf: sideOf, onBoard: onBoard, canPlace: canPlace, freeU: freeU, powerOf: powerOf,
+    gesture: gesture, GESTURE_OUT: GESTURE_OUT, GESTURE_ALONG: GESTURE_ALONG, GESTURE_STEEP: GESTURE_STEEP,
+    shoot: shoot, step: step, run: run, zone: zone, points: points, settle: settle, roundDone: roundDone, endRound: endRound,
+    ray: ray, slide: slide, powerFor: powerFor, copy: copy, candidates: candidates, judge: judge, choose: choose,
+    snapshot: snapshot, restore: restore
+  };
+}
+if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
+/* ==== ENGINE END ==== */
+</script>
+<script>
+(function () {
+  'use strict';
+  var C = window.Chogan, el = C.el;
+  var E = CrokinoleEngineFactory(window.ChoganCue), Cue = E.Cue;
+  var LEVELS = ['easy', 'medium', 'hard'];
+  var ACCENT = '#5E080D';
+  // Side 0 shoots red discs from the bottom, side 1 black from the top
+  var DISC = [{ fill: '#A8322E', ring: '#6A1A17', line: '#D9706A' }, { fill: '#2D2926', ring: '#0E0C0B', line: '#5A524C' }];
+  var FR = 22; // ditch and rail round the playing surface, in board units
+
+  C.boot({});
+  var ctx = C.game({
+    id: 'crokinole',
+    name: { fa: 'کروکینول', en: 'Crokinole', zh: '弹盘棋', de: 'Crokinole', es: 'Crokinole', pl: 'Crokinole', fr: 'Crokinole', ar: 'كروكينول', hi: 'क्रोकिनोल', ru: 'Крокинол', pt: 'Crokinole', it: 'Crokinole', el: 'Κροκινόλ' },
+    accent: ACCENT,
+    mood: 'menu',
+    strings: {
+      fa: {
+        ckBoard: 'صفحه‌ی گرد کروکینول از بالا', ckVsBot: 'مقابل ربات', ckPeople: 'دو نفره', ckBot: 'ربات', ckPlayerN: 'بازیکن {n}', ckNew: 'بازی تازه',
+        ckRoundN: 'دور {n}', ckTo: 'تا {n} امتیاز', ckWon: '{n} برد', ckDraw: 'مساوی', ckLeft: '{n} مهره مانده', ckLive: 'این دور {n}', ckOnBoard: 'روی صفحه {n}',
+        ckYour: 'نوبت توست: مهره را روی ربع خودت جابه‌جا کن، بعد از آن عقب بکش و رها کن.', ckTurnName: 'نوبت {n}: مهره را جابه‌جا کن، عقب بکش و رها کن.', ckBotTurn: 'ربات نشانه می‌گیرد…',
+        ckMustHit: 'مهره‌ی حریف روی صفحه است: باید به یکی‌اش بخوری.', ckOpen: 'صفحه خالی است: مهره باید به حلقه‌ی ۱۵ برسد.',
+        ckMiss: 'خطای {n}: به هیچ مهره‌ی حریف نخورد، پس مهره و هر مهره‌ی خودی که تکان داد برداشته شد.', ckShort: 'مهره‌ی {n} به حلقه‌ی ۱۵ نرسید و برداشته شد.',
+        ckTwenty: 'بیست! مستقیم توی سوراخ.', ckTwentyOp: 'بیستِ حریف.', ckOff: '{n} مهره از صفحه رفت.', ckBlocked: 'جای مهره پر است؛ کمی جابه‌جایش کن.',
+        ckRoundOver: 'پایان دور {n}', ckOnBoardPts: 'روی صفحه', ckTwenties: 'بیست‌ها', ckRoundPts: 'امتیاز دور', ckGamePts: 'جمع بازی', ckRoundWin: '{n} {p} امتیاز می‌گیرد.', ckRoundTie: 'مساوی؛ کسی امتیاز نمی‌گیرد.',
+        ckNext: 'دور بعد', ckRounds: 'دورها', ckPoints: 'امتیاز', ckDaily: 'کروکینول روزانه',
+        ckKMove: 'جابه‌جایی مهره (با Shift آرام‌تر)', ckKAim: 'چرخاندن جهت (با Shift آرام‌تر)', ckKPower: 'قدرت ضربه', ckKShoot: 'ضربه',
+        ckRules: 'صفحه را از بالا می‌بینی. هر نفر ۱۲ مهره دارد و به نوبت از ربع خودش روی خط بیرونی ضربه می‌زند: مهره را روی خط جابه‌جا کن، بعد از آن عقب بکش و رها کن؛ هرچه بیشتر بکشی ضربه محکم‌تر است. اگر مهره‌ای از حریف روی صفحه باشد، ضربه‌ات باید به یکی از آن‌ها بخورد، مستقیم یا از راه مهره‌های دیگر؛ وگرنه مهره‌ات و هر مهره‌ی خودی که تکان داد برداشته می‌شود. اگر صفحه از مهره‌ی حریف خالی باشد، مهره‌ات باید به حلقه‌ی ۱۵ برسد. مهره‌ای که در سوراخ وسط بیفتد همان لحظه ۲۰ امتیاز برای صاحبش دارد. مهره‌ای که بیرون از خط شلیک بماند یا به گودال بیفتد برداشته می‌شود. وقتی همه‌ی مهره‌ها زده شد، مهره‌ها بر اساس حلقه امتیاز می‌گیرند (۱۵، ۱۰، ۵؛ مهره‌ی روی خط امتیاز حلقه‌ی کمتر را دارد) و فقط برنده‌ی دور تفاضل را می‌گیرد. هر کس زودتر به ۱۰۰ برسد می‌برد.',
+        ckTutTitle0: 'ضربه', ckTutText0: 'مهره را روی ربع خودت از خط بیرونی جابه‌جا کن. بعد انگشتت را رویش بگذار، عقب بکش و رها کن.',
+        ckTutTitle1: 'امتیاز', ckTutText1: 'هرچه به وسط نزدیک‌تر، امتیاز بیشتر: ۵، ۱۰، ۱۵. سوراخ وسط ۲۰ است. میخ‌ها دور حلقه‌ی ۱۵ ایستاده‌اند.',
+        ckTutTitle2: 'باید بخوری', ckTutText2: 'اگر مهره‌ی حریف روی صفحه است، ضربه‌ات باید به آن بخورد، وگرنه مهره‌ات برداشته می‌شود. بیرون انداختن مهره‌ی حریف بهترین کار است.',
+        ckTutTitle3: 'دور و بازی', ckTutText3: 'وقتی هر ۲۴ مهره زده شد، فقط برنده‌ی دور تفاضل امتیازها را می‌گیرد. اولین کسی که به ۱۰۰ برسد می‌برد.'
+      },
+      en: {
+        ckBoard: 'Round crokinole board seen from above', ckVsBot: 'Against the bot', ckPeople: 'Two players', ckBot: 'Bot', ckPlayerN: 'Player {n}', ckNew: 'New game',
+        ckRoundN: 'Round {n}', ckTo: 'First to {n}', ckWon: '{n} wins', ckDraw: 'Draw', ckLeft: '{n} to shoot', ckLive: 'This round: {n}', ckOnBoard: '{n} on the board',
+        ckYour: 'Your turn: slide your disc along your quarter, then pull back from it and let go.', ckTurnName: '{n} to play: slide the disc, pull back and let go.', ckBotTurn: 'The bot is aiming…',
+        ckMustHit: 'Their discs are on the board: you must hit one.', ckOpen: 'The board is clear: your disc must reach the 15 ring.',
+        ckMiss: 'Foul by {n}: it didn\'t touch the other side\'s discs, so the shot disc came off, along with any of the shooter\'s own discs it moved.', ckShort: '{n}: the disc stopped short of the 15 ring and came off.',
+        ckTwenty: 'Twenty! Straight in the hole.', ckTwentyOp: 'A twenty for the other side.', ckOff: '{n} off the board.', ckBlocked: 'Something is in the way; slide the disc a little.',
+        ckRoundOver: 'End of round {n}', ckOnBoardPts: 'On the board', ckTwenties: 'Twenties', ckRoundPts: 'Round', ckGamePts: 'Game', ckRoundWin: '{n} scores {p}.', ckRoundTie: 'A tie; nobody scores.',
+        ckNext: 'Next round', ckRounds: 'Rounds', ckPoints: 'Points', ckDaily: 'Daily Crokinole',
+        ckKMove: 'Slide the disc (finer with Shift)', ckKAim: 'Turn the aim (finer with Shift)', ckKPower: 'Power', ckKShoot: 'Shoot',
+        ckRules: 'You see the board from above. Each side has 12 discs and you take turns shooting them from your own quarter of the outer line: slide the disc along the line, then pull back from it and let go; the farther you pull, the harder the shot. If any of the other side\'s discs is on the board, your shot must touch one, directly or through other discs, or your disc comes off along with every disc of yours it moved. If none of theirs is on the board, your disc must reach the 15 ring or it comes off. A disc that drops into the hole in the middle scores 20 for its owner straight away. A disc left outside the shooting line, or in the ditch, comes off. When every disc is shot, discs score by ring (15, 10, 5; one on a line scores the lower ring) and only the round\'s winner scores, the difference. First to 100 wins.',
+        ckTutTitle0: 'The shot', ckTutText0: 'Slide your disc along your quarter of the outer line. Then put your finger on it, pull back and let go.',
+        ckTutTitle1: 'Scoring', ckTutText1: 'The nearer the middle, the more it scores: 5, 10, 15. The hole is 20. Eight pegs guard the 15 ring.',
+        ckTutTitle2: 'Hit theirs', ckTutText2: 'If their discs are on the board, your shot must hit one or yours comes off. Knocking theirs off is the best shot there is.',
+        ckTutTitle3: 'Rounds', ckTutText3: 'When all 24 discs are shot, only the round\'s winner scores, the difference. First to 100 wins.'
+      }
+    }
+  });
+
+  var params = new URLSearchParams(location.search);
+  var dailyDate = params.get('daily');
+  var prefs = ctx.store.get('prefs', null);
+  if (!prefs || typeof prefs !== 'object') prefs = {};
+  if (prefs.mode !== 'bot' && prefs.mode !== 'people') prefs.mode = 'bot';
+  if (LEVELS.indexOf(prefs.level) < 0) prefs.level = ctx.firstLevel('medium');
+
+  // G: the game. shot: the shot on the move. drag: a finger aiming or sliding the disc.
+  var G = null, shot = null, drag = null, kbAim = -Math.PI / 2, kbPower = 0.45, kbOn = false, botAim = null, botTimer = 0;
+  var raf = 0, last = 0, acc = 0, paused = false, ended = false, msg = '', lastHit = 0, lastPeg = 0, sinks = [], V = null, roundOpen = false, readHold = false;
+
+  var cv = el('canvas', { class: 'ck-canvas', role: 'img', 'aria-label': C.t('ckBoard') });
+  var box = el('div', { class: 'ck-box' }, [cv]);
+  var top = el('div', { class: 'ck-top ch-above' });
+  var players = el('div', { class: 'ck-players ch-above' });
+  var status = el('div', { class: 'ck-status', role: 'status', 'aria-live': 'polite' });
+  var wrap = el('div', { class: 'ck-wrap ch-split' }, [el('div', { class: 'ch-fit' }, [box]), el('div', { class: 'ch-side' }, [top, players, status])]);
+
+  ctx.button({ icon: 'help', label: C.t('help'), onClick: showHelp });
+  ctx.button({ icon: 'refresh', label: C.t('ckNew'), onClick: askNew });
+  ctx.main.appendChild(wrap);
+  ctx.mount();
+
+  /* ------------------------------------------------------------ setup */
+
+  function botRnd() { return G.daily ? C.daily('crokinole', G.daily + '|t' + G.M.shots).rng : Math.random; }
+  function newGame(o) {
+    var daily = o.daily || null;
+    G = { mode: daily ? 'bot' : o.mode, level: daily ? 'medium' : o.level, daily: daily, startedAt: C.now() };
+    G.M = E.board();
+    if (!daily) { prefs.mode = o.mode; prefs.level = o.level; ctx.store.set('prefs', prefs); }
+    reset();
+  }
+  function reset() {
+    shot = null; drag = null; botAim = null; clearTimeout(botTimer); ended = false; msg = ''; readHold = false; sinks = []; kbOn = false; roundOpen = false;
+    placeWaiting(); render(); nextTurn();
+  }
+  function current() { return { mode: G.mode, level: G.level }; }
+  function isBot(t) { return G.mode === 'bot' && t === 1; }
+  function pname(t) {
+    if (t === 0) return G.mode === 'people' ? (C.state.profile.name || C.t('ckPlayerN', { n: C.num(1) })) : (C.state.profile.name || C.t('you'));
+    return isBot(t) ? C.t('ckBot') : (C.players.name(2) || C.t('ckPlayerN', { n: C.num(2) }));
+  }
+  function canRename(t) { return G.mode === 'people' && t === 1 && !G.daily; }
+  function humanTurn() { return G && !ended && !shot && !botAim && !roundOpen && !G.M.over && !isBot(G.M.turn); }
+  // the disc waiting to be shot stands at the side's last spot, moved off any disc in the way
+  function placeWaiting() { if (G && !G.M.over) G.M.pos[G.M.turn] = E.freeU(G.M, G.M.pos[G.M.turn]); }
+  function waiting() { var t = G.M.turn; return E.at(t, G.M.pos[t]); }
+  function oppOn() { return E.onBoard(G.M, 1 - G.M.turn) > 0; }
+
+  /* ------------------------------------------------------------- turns */
+
+  function nextTurn() {
+    if (!G || ended || roundOpen) return;
+    if (isBot(G.M.turn)) {
+      clearTimeout(botTimer);
+      botTimer = setTimeout(botMove, readHold ? 2500 : (C.ui.reduceMotion() ? 250 : 650));
+      readHold = false;
+    } else kbAim = G.M.turn === 0 ? -Math.PI / 2 : Math.PI / 2;
+    renderStatus(); kick();
+  }
+  function botMove() {
+    if (!G || ended || shot || roundOpen || paused || document.hidden) { if (G && !ended && !shot && !roundOpen) botTimer = setTimeout(botMove, 400); return; }
+    var c = E.choose(G.M, G.level, botRnd());
+    if (!E.canPlace(G.M, c.u)) c.u = E.freeU(G.M, c.u);
+    botAim = { u0: G.M.pos[G.M.turn], u: c.u, angle: c.angle, power: c.power, t0: performance.now() };
+    kick();
+  }
+  function shoot(u, angle, power) {
+    var s = E.shoot(G.M, u, angle, power);
+    if (!s) { msg = C.t('ckBlocked'); C.feedback('bad'); renderStatus(); kick(); return; }
+    shot = s; drag = null; botAim = null; last = 0; acc = 0;
+    C.audio.sfx('shoot');
+    renderStatus(); kick();
+  }
+  function endShot() {
+    var s = shot, by = s.by, mine = !(G.mode === 'bot' && by === 1);
+    shot = null; sinks = [];
+    var ev = E.settle(G.M, s), parts = [];
+    if (ev.foul) parts.push(C.t('ckMiss', { n: pname(by) }));
+    if (ev.short) parts.push(C.t('ckShort', { n: pname(by) }));
+    // a foul's message needs reading time: the bot waits longer before its next shot
+    readHold = ev.foul || ev.short;
+    if (ev.twenties[by]) parts.push(C.t('ckTwenty'));
+    if (ev.twenties[1 - by]) parts.push(C.t('ckTwentyOp'));
+    var gone = s.out.length + ev.removed - (ev.foul ? 0 : 0);
+    if (gone && !ev.foul && !ev.short) parts.push(C.t('ckOff', { n: C.num(gone) }));
+    msg = parts.join(' ');
+    if (ev.foul || ev.short) C.feedback(mine ? 'bad' : 'good');
+    else if (ev.twenty || (ev.hitOpp && s.out.length)) C.feedback(mine ? 'good' : 'thud');
+    var rec = E.endRound(G.M);
+    if (G.M.over) {
+      ended = true; ctx.clearSave(); render();
+      setTimeout(finish, C.ui.reduceMotion() ? 300 : 1100);
+      return;
+    }
+    placeWaiting();
+    save(); render();
+    if (rec) showRound(rec); else nextTurn();
+  }
+
+  /* -------------------------------------------------------------- loop */
+
+  function frame(now) {
+    raf = 0;
+    if (!G) return;
+    var blocked = paused || document.hidden || !!document.querySelector('.ch-scrim');
+    if (shot) {
+      if (!last || blocked) last = now;
+      acc += Math.min(0.1, (now - last) / 1000); last = now;
+      var hits = 0, pegs = 0, more = true, dropped = false;
+      while (acc >= Cue.DT) {
+        acc -= Cue.DT;
+        more = E.step(shot);
+        hits += shot.hits; pegs += shot.stepPegs;
+        for (var i = 0; i < shot.stepDrops.length; i++) {
+          var d = shot.stepDrops[i];
+          sinks.push({ id: d.id, x: d.x, y: d.y, t0: now, side: E.sideOf(G.M, d.id) });
+          dropped = true;
+        }
+        if (!more) break;
+      }
+      if (hits && now - lastHit > 70) { C.audio.sfx('hit'); lastHit = now; }
+      if (pegs && now - lastPeg > 90) { C.audio.sfx('select'); lastPeg = now; }
+      if (dropped) C.audio.sfx('pop');
+      if (!more) endShot();
+    }
+    if (botAim && !blocked) {
+      var q = (now - botAim.t0) / (C.ui.reduceMotion() ? 1 : 450);
+      G.M.pos[G.M.turn] = botAim.u0 + (botAim.u - botAim.u0) * Math.min(1, q);
+      if (now - botAim.t0 > (C.ui.reduceMotion() ? 150 : 1100)) shoot(botAim.u, botAim.angle, botAim.power);
+    }
+    draw(now);
+    sinks = sinks.filter(function (k) { return now - k.t0 < Cue.SINK_MS; });
+    if (shot || botAim || sinks.length || humanTurn()) kick();
+  }
+  function kick() { if (!raf) raf = requestAnimationFrame(frame); }
+
+  /* ------------------------------------------------------------ rounds */
+
+  function showRound(rec) {
+    roundOpen = true; renderStatus();
+    var tbl = el('table', { class: 'ck-round' }, [
+      el('tr', {}, [el('th', { text: '' }), el('th', { text: pname(0) }), el('th', { text: pname(1) })]),
+      el('tr', {}, [el('td', { text: C.t('ckOnBoardPts') }), el('td', { text: C.num(rec.p[0] - rec.tw[0] * 20) }), el('td', { text: C.num(rec.p[1] - rec.tw[1] * 20) })]),
+      el('tr', {}, [el('td', { text: C.t('ckTwenties') }), el('td', { text: C.num(rec.tw[0] * 20) }), el('td', { text: C.num(rec.tw[1] * 20) })]),
+      el('tr', {}, [el('td', { text: C.t('ckRoundPts') }), el('td', { text: C.num(rec.p[0]) }), el('td', { text: C.num(rec.p[1]) })]),
+      el('tr', { class: 'ck-total' }, [el('td', { text: C.t('ckGamePts') }), el('td', { text: C.num(G.M.score[0]) }), el('td', { text: C.num(G.M.score[1]) })])
+    ]);
+    var line = rec.winner < 0 ? C.t('ckRoundTie') : C.t('ckRoundWin', { n: pname(rec.winner), p: C.num(rec.add[rec.winner]) });
+    if (rec.winner >= 0) C.feedback(G.mode === 'bot' && rec.winner === 1 ? 'bad' : 'good');
+    C.ui.modal({
+      title: C.t('ckRoundOver', { n: C.num(rec.round) }),
+      body: [el('p', { style: { 'font-weight': '700', 'text-align': 'center' }, text: line }), tbl],
+      actions: [{ label: C.t('ckNext'), kind: 'primary' }],
+      onClose: function () { roundOpen = false; render(); nextTurn(); }
+    });
+  }
+
+  /* ------------------------------------------------------------ result */
+
+  function finish() {
+    var M = G.M, w = M.winner, won = G.mode === 'people' || M.draw ? null : w === 0;
+    var coins = 6, points = 15;
+    if (G.mode === 'bot') {
+      var base = { easy: 6, medium: 12, hard: 20 }[G.level];
+      coins = won ? base : Math.max(2, Math.round(base * 0.3));
+      points = won ? base * 4 : Math.round(base * 1.2);
+    }
+    var label = C.num(M.score[0]) + '–' + C.num(M.score[1]);
+    if (G.daily) {
+      var first = C.stats.daily('crokinole', G.daily, { label: label, win: won === true });
+      if (!first) { coins = Math.round(coins * 0.2); points = Math.round(points * 0.2); }
+    }
+    ctx.finish({
+      won: won,
+      title: M.draw ? C.t('ckDraw') : (G.mode === 'people' ? C.t('ckWon', { n: pname(w) }) : (won ? C.t('won') : C.t('lost'))),
+      timeMs: C.now() - G.startedAt, coins: coins, points: points,
+      lines: [{ label: C.t('ckPoints'), value: label }, { label: C.t('ckRounds'), value: C.num(M.rounds.length) }],
+      shareText: 'چوگان · کروکینول' + (G.daily ? ('\nروزانه ' + G.daily) : '') + '\n' + M.score[0] + '–' + M.score[1],
+      paint: cardPaint(),
+      onAgain: G.daily ? null : function () { newGame(current()); }
+    });
+  }
+
+  /* ------------------------------------------------------------- saves */
+
+  ctx.autosave(function () {
+    if (!G || ended || G.M.over || G.M.shots === 0) return { inProgress: false };
+    return { g: { mode: G.mode, level: G.level, daily: G.daily, m: E.snapshot(G.M), elapsed: C.now() - G.startedAt } };
+  });
+  function save() { ctx.save(); }
+  function restore(sv) {
+    var g = sv && sv.g;
+    if (!g || (g.mode !== 'bot' && g.mode !== 'people') || LEVELS.indexOf(g.level) < 0) return false;
+    var M = E.restore(g.m);
+    if (!M) return false;
+    G = { mode: g.mode, level: g.level, daily: g.daily || null, M: M, startedAt: C.now() - (g.elapsed || 0) };
+    reset();
+    return true;
+  }
+  function askNew() {
+    if (!G || !G.daily) { settings(); return; }
+    var dd = G.daily;
+    if (ended || G.M.shots === 0) { newGame({ daily: dd }); return; }
+    C.ui.confirm({ title: C.t('ckNew'), body: C.t('resetWarn'), onOk: function () { newGame({ daily: dd }); } });
+  }
+  function settings() {
+    var o = G ? current() : { mode: prefs.mode, level: prefs.level }, body = el('div', { class: 'ch-col', style: { gap: 'var(--s-3)', 'align-items': 'center' } });
+    function rows() {
+      body.innerHTML = '';
+      body.appendChild(C.ui.segmented([{ value: 'bot', label: C.t('ckVsBot') }, { value: 'people', label: C.t('ckPeople') }], o.mode, function (v) { o.mode = v; rows(); }));
+      if (o.mode === 'bot') body.appendChild(C.ui.segmented(LEVELS.map(function (l) { return { value: l, label: C.t(l) }; }), o.level, function (v) { o.level = v; }));
+      if (G && !ended && G.M.shots > 0) body.appendChild(el('p', { class: 'ch-xs ch-dim', text: C.t('resetWarn') }));
+    }
+    rows();
+    C.ui.modal({
+      title: C.t('ckNew'), closeButton: true, body: [body],
+      actions: [{ label: C.t('cancel') }, { label: C.t('start'), kind: 'primary', onClick: function () { newGame(o); } }]
+    });
+  }
+
+  /* --------------------------------------------------------------- draw */
+
+  var EXT = E.R_EDGE + FR;
+  function view() {
+    var r = box.getBoundingClientRect(), side = Math.max(120, Math.min(r.width || 0, r.height || 0));
+    return { k: side / (2 * EXT), w: Math.floor(side), h: Math.floor(side) };
+  }
+  function toWorld(v, sx, sy) { return { x: sx / v.k - EXT, y: sy / v.k - EXT }; }
+  function darkTheme() {
+    var t = document.documentElement.getAttribute('data-theme');
+    if (t === 'dark') return true;
+    if (t === 'light') return false;
+    return !!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+  function draw(now) {
+    if (!G) return;
+    now = now || performance.now();
+    var v = view(), dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (cv.width !== Math.round(v.w * dpr) || cv.height !== Math.round(v.h * dpr)) { cv.width = Math.round(v.w * dpr); cv.height = Math.round(v.h * dpr); }
+    cv.style.width = v.w + 'px'; cv.style.height = v.h + 'px';
+    V = v;
+    var g = cv.getContext('2d'), k = v.k * dpr;
+    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, cv.width, cv.height);
+    g.setTransform(k, 0, 0, k, EXT * k, EXT * k);
+    dark = darkTheme();
+    paintBoard(g, G.M.turn, !G.M.over && !ended && !shot);
+    paintGutter(g, G.M.gutter);
+    paintSinks(g, now);
+    paintDiscs(g, shot ? shot.balls : G.M.b, shot ? shot.side : G.M.side);
+    if (!shot && !ended && !G.M.over && !roundOpen) paintWaiting(g, now);
+    paintAim(g, now);
+  }
+  var dark = false;
+  function ring(g, r, w, col) { g.strokeStyle = col; g.lineWidth = w; g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.stroke(); }
+  function paintBoard(g, turn, showQuarter) {
+    var dk = darkTheme(), R = E.R_EDGE;
+    // the rail, darker at its outer edge, and the ditch inside it
+    g.fillStyle = '#4A2E1A'; g.beginPath(); g.arc(0, 0, EXT, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#6B4427'; g.beginPath(); g.arc(0, 0, EXT - 1.6, 0, Math.PI * 2); g.fill();
+    g.fillStyle = dk ? '#1E140C' : '#2E2018'; g.beginPath(); g.arc(0, 0, EXT - 6, 0, Math.PI * 2); g.fill();
+    // the playing surface, with a faint grain
+    g.fillStyle = dk ? '#4A3A28' : '#EBD5A8'; g.beginPath(); g.arc(0, 0, R, 0, Math.PI * 2); g.fill();
+    g.save(); g.beginPath(); g.arc(0, 0, R, 0, Math.PI * 2); g.clip();
+    g.strokeStyle = dk ? 'rgba(255,220,160,.06)' : 'rgba(150,105,50,.10)'; g.lineWidth = 0.8;
+    g.beginPath();
+    for (var y = -R + 4; y < R; y += 9) { g.moveTo(-R, y); g.bezierCurveTo(-R * 0.4, y + 2.5, R * 0.4, y - 2.5, R, y + 1); }
+    g.stroke();
+    // the 15 zone a shade darker, so the target reads at a glance
+    g.fillStyle = dk ? 'rgba(0,0,0,.14)' : 'rgba(120,80,35,.10)'; g.beginPath(); g.arc(0, 0, E.R15, 0, Math.PI * 2); g.fill();
+    // the quarter on turn, faintly tinted
+    if (showQuarter) {
+      var h = E.HOME[turn], a0 = h - Math.PI / 4, a1 = h + Math.PI / 4;
+      g.fillStyle = turn === 0 ? 'rgba(168,50,46,.10)' : (dk ? 'rgba(255,255,255,.06)' : 'rgba(45,41,38,.08)');
+      g.beginPath(); g.arc(0, 0, R, a0, a1); g.arc(0, 0, E.R10, a1, a0, true); g.closePath(); g.fill();
+    }
+    g.restore();
+    var ink = dk ? '#B79B6C' : '#3B2614';
+    ring(g, E.R5, 1.4, ink); ring(g, E.R10, 0.8, ink); ring(g, E.R15, 0.8, ink);
+    // the four quarter lines across the 5 zone
+    g.strokeStyle = ink; g.lineWidth = 0.8; g.beginPath();
+    for (var q = 0; q < 4; q++) {
+      var a = Math.PI / 4 + q * Math.PI / 2;
+      g.moveTo(Math.cos(a) * E.R10, Math.sin(a) * E.R10); g.lineTo(Math.cos(a) * E.R5, Math.sin(a) * E.R5);
+    }
+    g.stroke();
+    // the 20 hole
+    g.fillStyle = '#140D07'; g.beginPath(); g.arc(0, 0, E.R_HOLE, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = dk ? '#8A6A44' : '#7A5230'; g.lineWidth = 0.7; g.beginPath(); g.arc(0, 0, E.R_HOLE + 0.4, 0, Math.PI * 2); g.stroke();
+    // the pegs: a post in a black rubber sleeve
+    E.PEGS.forEach(function (P) {
+      g.fillStyle = 'rgba(40,20,0,.25)'; g.beginPath(); g.arc(P.x + 0.4, P.y + 0.6, E.RP, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#1A1512'; g.beginPath(); g.arc(P.x, P.y, E.RP, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#8A7560'; g.beginPath(); g.arc(P.x, P.y, E.RP * 0.45, 0, Math.PI * 2); g.fill();
+    });
+    // the ring values, small, in the 5 and 10 zones of the side quarters
+    g.fillStyle = dk ? 'rgba(230,210,170,.45)' : 'rgba(59,38,20,.45)';
+    g.font = '700 9px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    [[(E.R5 + E.R10) / 2, '5'], [(E.R10 + E.R15) / 2, '10']].forEach(function (z) { g.fillText(z[1], z[0], 0); g.fillText(z[1], -z[0], 0); });
+    g.fillText('15', 0, E.R15 * 0.55); g.fillText('15', 0, -E.R15 * 0.55);
+  }
+  function discAt(g, x, y, r, look, alpha) {
+    if (alpha !== undefined) g.globalAlpha = alpha;
+    g.fillStyle = 'rgba(40,20,0,.25)'; g.beginPath(); g.arc(x + 0.5, y + 0.8, r, 0, Math.PI * 2); g.fill();
+    g.fillStyle = look.ring; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+    g.fillStyle = look.fill; g.beginPath(); g.arc(x, y, r * 0.86, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = look.line; g.lineWidth = r * 0.1; g.beginPath(); g.arc(x, y, r * 0.55, 0, Math.PI * 2); g.stroke();
+    // a black disc on the dark walnut board needs a light rim to be seen at all
+    if (look === DISC[1] && dark) { g.strokeStyle = 'rgba(255,240,220,.55)'; g.lineWidth = 0.7; g.beginPath(); g.arc(x, y, r + 0.2, 0, Math.PI * 2); g.stroke(); }
+    g.globalAlpha = 1;
+  }
+  function paintDiscs(g, B, side) {
+    for (var i = 0; i < B.length; i++) {
+      var b = B[i];
+      if (!b.inPlay) continue;
+      var t = side[b.id];
+      discAt(g, b.x, b.y, E.RD, DISC[t === undefined ? 0 : t]);
+    }
+  }
+  // discs that came off lie in the ditch where they left, slightly faded
+  function paintGutter(g, list) {
+    var r = E.R_EDGE + (FR - 6) / 2 + 0.5;
+    list.forEach(function (e) { discAt(g, Math.cos(e.a) * r, Math.sin(e.a) * r, E.RD * 0.9, DISC[e.side], 0.75); });
+  }
+  function paintSinks(g, now) {
+    sinks.forEach(function (k) {
+      var q = Math.min(1, (now - k.t0) / Cue.SINK_MS), r = E.RD * (1 - q * 0.6);
+      discAt(g, k.x * (1 - q), k.y * (1 - q), r, DISC[k.side < 0 ? 0 : k.side], 1 - q * 0.7);
+    });
+  }
+  function paintWaiting(g, now) {
+    var p = waiting(), t = G.M.turn, ok = E.canPlace(G.M, G.M.pos[t]);
+    discAt(g, p.x, p.y, E.RD, DISC[t]);
+    if (!ok) { g.strokeStyle = '#D23B3B'; g.lineWidth = 1; g.beginPath(); g.arc(p.x, p.y, E.RD + 1, 0, Math.PI * 2); g.stroke(); }
+    // the disc on turn breathes, so a new player sees what to touch
+    if (humanTurn() && !drag) {
+      var pulse = C.ui.reduceMotion() ? 0.5 : 0.5 + 0.5 * Math.sin(now / 260);
+      g.strokeStyle = 'rgba(168,50,46,' + (0.35 + 0.5 * pulse) + ')'; g.lineWidth = 1.1;
+      g.beginPath(); g.arc(p.x, p.y, E.RD + 3, 0, Math.PI * 2); g.stroke();
+    }
+  }
+  // The shot to come: a dotted path to the first disc or peg it meets, the disc's ghost
+  // there and the way a hit disc will go; the colour says how hard
+  function guide(g, angle, power, finger) {
+    var st = waiting(), hit = E.ray(G.M, st.x, st.y, angle);
+    var col = power > 0.8 ? '#D9480F' : (power > 0.45 ? '#B7791F' : (darkTheme() ? '#E6D3AE' : '#3B2614'));
+    if (finger) {
+      g.strokeStyle = 'rgba(59,38,20,.35)'; g.lineWidth = 0.8; g.setLineDash([1.6, 2]);
+      g.beginPath(); g.moveTo(st.x, st.y); g.lineTo(finger.x, finger.y); g.stroke();
+    }
+    g.strokeStyle = col; g.lineWidth = 1.1; g.setLineDash([2.8, 2.4]);
+    g.beginPath(); g.moveTo(st.x, st.y); g.lineTo(hit.x, hit.y); g.stroke();
+    g.setLineDash([]);
+    if (hit.id !== null || hit.peg) {
+      g.strokeStyle = col; g.lineWidth = 0.8; g.beginPath(); g.arc(hit.x, hit.y, E.RD, 0, Math.PI * 2); g.stroke();
+      if (hit.id !== null) {
+        var c = null; for (var i = 0; i < G.M.b.length; i++) if (G.M.b[i].id === hit.id) c = G.M.b[i];
+        if (c) { g.lineWidth = 1.2; g.beginPath(); g.moveTo(c.x, c.y); g.lineTo(c.x + Math.cos(hit.obj) * 24, c.y + Math.sin(hit.obj) * 24); g.stroke(); }
+      }
+    }
+    g.strokeStyle = col; g.lineWidth = 1.8; g.lineCap = 'round';
+    g.beginPath(); g.arc(st.x, st.y, E.RD + 3.2, angle + Math.PI - power * Math.PI, angle + Math.PI + power * Math.PI); g.stroke();
+    g.lineCap = 'butt';
+  }
+  function paintAim(g, now) {
+    if (shot) return;
+    if (drag && drag.mode === 'aim' && drag.power > 0) guide(g, drag.angle, drag.power, drag.p);
+    else if (botAim && now - botAim.t0 > 450) guide(g, botAim.angle, botAim.power * Math.min(1, (now - botAim.t0 - 450) / 400), null);
+    else if (kbOn && humanTurn()) guide(g, kbAim, kbPower, null);
+  }
+  function cardPaint() {
+    var B = G.M.b.map(function (b) { return { id: b.id, x: b.x, y: b.y, inPlay: true }; }), side = G.M.side, gut = G.M.gutter.slice();
+    return function (gg, w, h) {
+      var ww = 2 * EXT, k = Math.min(w / ww, h / ww);
+      gg.save(); gg.translate((w - ww * k) / 2, (h - ww * k) / 2); gg.scale(k, k); gg.translate(EXT, EXT);
+      dark = darkTheme(); paintBoard(gg, 0, false); paintGutter(gg, gut); paintDiscs(gg, B, side);
+      gg.restore();
+    };
+  }
+
+  /* ----------------------------------------------------------------- ui */
+
+  function renderTop() {
+    top.innerHTML = '';
+    if (G.daily) top.appendChild(el('span', { class: 'ch-badge ch-badge--accent' }, [C.icon('calendar', 14), el('span', { text: C.t('ckDaily') + ' — ' + C.num(G.daily) })]));
+    else top.appendChild(el('button', { class: 'ch-badge ch-tap', type: 'button', onclick: askNew, text: G.mode === 'bot' ? C.t('ckVsBot') + ' · ' + C.t(G.level) : C.t('ckPeople') }));
+    top.appendChild(el('span', { class: 'ch-badge', text: C.t('ckRoundN', { n: C.num(G.M.round) }) }));
+    top.appendChild(el('span', { class: 'ch-badge', text: C.t('ckTo', { n: C.num(E.TARGET) }) }));
+  }
+  function renderPlayers() {
+    players.innerHTML = '';
+    var live = E.points(G.M);
+    for (var t = 0; t < 2; t++) {
+      var row = el('div', { class: 'ck-player__row' }, [
+        el('span', { class: 'ck-player__dot' + (t === 1 ? ' ck-player__dot--dark' : ''), style: { background: DISC[t].fill } }),
+        el('span', { class: 'ck-player__name', text: pname(t) }),
+        el('span', { class: 'ck-player__score', text: C.num(G.M.score[t]) })
+      ]);
+      var sub = el('div', { class: 'ck-player__sub', text: C.t('ckLive', { n: C.num(live[t]) }) + ' · ' + C.t('ckLeft', { n: C.num(G.M.left[t]) }) });
+      var card = el('div', { class: 'ck-player' }, [row, sub]);
+      if (!ended && !G.M.over && G.M.turn === t) card.classList.add('is-on');
+      if (canRename(t)) C.ui.renamable(card, 2, { placeholder: C.t('ckPlayerN', { n: C.num(2) }), onDone: render });
+      players.appendChild(card);
+    }
+  }
+  function renderStatus() {
+    if (!G) return;
+    var t = G.M.turn, s = msg;
+    if (!ended && !shot && !roundOpen && !G.M.over) {
+      var p = isBot(t) ? C.t('ckBotTurn') : (G.mode === 'bot' ? C.t('ckYour') : C.t('ckTurnName', { n: pname(t) }));
+      if (!isBot(t)) p += ' ' + C.t(oppOn() ? 'ckMustHit' : 'ckOpen');
+      s = s ? s + ' ' + p : p;
+    }
+    status.textContent = s;
+  }
+  function render() { if (!G) return; renderTop(); renderPlayers(); renderStatus(); draw(); }
+
+  /* -------------------------------------------------------------- input */
+
+  function worldPt(e) {
+    var r = cv.getBoundingClientRect();
+    return toWorld(V || view(), e.clientX - r.left, e.clientY - r.top);
+  }
+  // A finger on the waiting disc pulls it back to shoot: the shot goes the other way and the
+  // pull's length is the power. A finger elsewhere on the side's quarter of the line slides it.
+  cv.addEventListener('pointerdown', function (e) {
+    if (!humanTurn() || drag) return;
+    var p = worldPt(e), st = waiting(), t = G.M.turn, reach = Math.max(E.RD * 2.2, 26 / ((V && V.k) || 1.4));
+    var r = Math.hypot(p.x, p.y), off = Math.abs(Math.atan2(Math.sin(Math.atan2(p.y, p.x) - E.HOME[t]), Math.cos(Math.atan2(p.y, p.x) - E.HOME[t])));
+    if (Math.hypot(st.x - p.x, st.y - p.y) <= reach) drag = { pid: e.pointerId, mode: 'pick', p0: p, p: p, angle: 0, power: 0 };
+    else if (Math.abs(r - E.R5) < 18 && off < Math.PI / 4 + 0.08) { drag = { pid: e.pointerId, mode: 'slide' }; G.M.pos[t] = E.uOf(t, p.x, p.y); }
+    else return;
+    e.preventDefault();
+    kbOn = false; renderStatus();
+    try { cv.setPointerCapture(e.pointerId); } catch (er) { /* old browsers */ }
+    kick();
+  });
+  cv.addEventListener('pointermove', function (e) {
+    if (!drag || e.pointerId !== drag.pid) return;
+    var p = worldPt(e), t = G.M.turn;
+    // A finger that grabbed the disc: slide or shot is decided once, by E.gesture (along the
+    // line = slide, out past the line = shot); until it is sure, nothing moves.
+    if (drag.mode === 'pick') {
+      var g = E.gesture(t, G.M.pos[t], p.x - drag.p0.x, p.y - drag.p0.y);
+      if (!g) return;
+      drag.mode = g;
+    }
+    if (drag.mode === 'slide') G.M.pos[t] = E.uOf(t, p.x, p.y);
+    else { var st = waiting(), dx = st.x - p.x, dy = st.y - p.y; drag.p = p; drag.angle = Math.atan2(dy, dx); drag.power = E.powerOf(Math.hypot(dx, dy) - E.RD * 0.5); }
+    kick();
+  });
+  function lift(e) {
+    if (!drag || e.pointerId !== drag.pid) return;
+    var d = drag; drag = null;
+    if (d.mode === 'aim' && e.type === 'pointerup' && d.power >= 0.05 && humanTurn()) shoot(G.M.pos[G.M.turn], d.angle, d.power);
+    else { renderStatus(); kick(); }
+  }
+  cv.addEventListener('pointerup', lift);
+  cv.addEventListener('pointercancel', lift);
+  cv.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  // Keys: A and D slide the disc, arrows aim and set the power, Space or Enter shoots
+  window.addEventListener('keydown', function (e) {
+    if (document.querySelector('.ch-scrim') || !humanTurn() || (e.target && e.target.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter'))) return;
+    var used = true, t = G.M.turn, step = e.shiftKey ? 0.01 : 0.05, dir = t === 0 ? 1 : -1;
+    if (C.keyIs(e, 'a')) G.M.pos[t] = Math.max(-1, Math.min(1, G.M.pos[t] - step * dir));
+    else if (C.keyIs(e, 'd')) G.M.pos[t] = Math.max(-1, Math.min(1, G.M.pos[t] + step * dir));
+    else if (e.key === 'ArrowLeft') kbAim -= e.shiftKey ? 0.005 : 0.03;
+    else if (e.key === 'ArrowRight') kbAim += e.shiftKey ? 0.005 : 0.03;
+    else if (e.key === 'ArrowUp') kbPower = Math.min(1, kbPower + 0.03);
+    else if (e.key === 'ArrowDown') kbPower = Math.max(0.05, kbPower - 0.03);
+    else if (e.key === ' ' || e.key === 'Enter') { if (kbOn) shoot(G.M.pos[t], kbAim, kbPower); else kbOn = true; }
+    else used = false;
+    if (used) { if (e.key !== ' ' && e.key !== 'Enter') kbOn = true; e.preventDefault(); kick(); }
+  });
+
+  C.onPause(function () { paused = true; drag = null; });
+  C.onResume(function () { paused = false; last = 0; kick(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { last = 0; kick(); } });
+  if (window.ResizeObserver) new ResizeObserver(function () { draw(); }).observe(box);
+
+  /* --------------------------------------------------------------- help */
+
+  function kb(k, what) { return el('div', { class: 'ch-item' }, [el('div', { class: 'ch-item__label', text: what }), el('span', { class: 'ch-badge', text: k })]); }
+  function showHelp() {
+    C.ui.modal({
+      title: C.t('help'),
+      body: [
+        el('p', { class: 'ch-dim', text: C.t('ckRules') }),
+        el('h3', { style: { 'margin-top': 'var(--s-4)' }, text: C.t('keyboard') }),
+        el('div', { class: 'ch-list' }, [kb('A D', C.t('ckKMove')), kb('← →', C.t('ckKAim')), kb('↑ ↓', C.t('ckKPower')), kb('Space / Enter', C.t('ckKShoot'))])
+      ],
+      actions: [{ label: C.t('tutorial'), onClick: function () { ctx.showTutorial(TUT); } }, { label: C.t('done'), kind: 'primary' }]
+    });
+  }
+  function tArt(kind) {
+    var s = '<svg viewBox="0 0 200 110" width="100%" direction="ltr"><circle cx="100" cy="55" r="52" fill="#4A2E1A"/><circle cx="100" cy="55" r="48" fill="#2E2018"/><circle cx="100" cy="55" r="44" fill="#EBD5A8"/>' +
+      '<g fill="none" stroke="#3B2614"><circle cx="100" cy="55" r="40.6" stroke-width="1.2"/><circle cx="100" cy="55" r="27" stroke-width=".8"/><circle cx="100" cy="55" r="13.5" stroke-width=".8"/></g><circle cx="100" cy="55" r="2.4" fill="#140D07"/>';
+    for (var i = 0; i < 8; i++) { var a = i * Math.PI / 4; s += '<circle cx="' + (100 + Math.cos(a) * 13.5).toFixed(1) + '" cy="' + (55 + Math.sin(a) * 13.5).toFixed(1) + '" r="1.3" fill="#1A1512"/>'; }
+    var d = function (x, y, t) { return '<circle cx="' + x + '" cy="' + y + '" r="3" fill="' + DISC[t].ring + '"/><circle cx="' + x + '" cy="' + y + '" r="2.4" fill="' + DISC[t].fill + '"/>'; };
+    if (kind === 0) s += d(100, 95.6, 0) + '<path d="M88 97 Q100 101 112 97" stroke="#D9480F" stroke-width="1.6" fill="none" stroke-dasharray="3 2"/><path d="M100 95.6 L100 106" stroke="rgba(59,38,20,.5)" stroke-width="1.2" stroke-dasharray="2 2"/><path d="M100 92 L100 62" stroke="#D9480F" stroke-width="1.4" stroke-dasharray="3 2"/>';
+    if (kind === 1) s += '<text x="100" y="22" font-size="7" font-weight="700" text-anchor="middle" fill="#3B2614">5</text><text x="100" y="35" font-size="7" font-weight="700" text-anchor="middle" fill="#3B2614">10</text><text x="100" y="48" font-size="7" font-weight="700" text-anchor="middle" fill="#3B2614">15</text><text x="108" y="57.5" font-size="7" font-weight="700" fill="#D9480F">20</text>';
+    if (kind === 2) s += d(112, 40, 1) + d(104, 92, 0) + '<path d="M104 89 L111 44" stroke="#D9480F" stroke-width="1.4" stroke-dasharray="3 2"/><path d="M114 37 L124 22" stroke="#2D2926" stroke-width="1.2" stroke-dasharray="2 2"/>';
+    if (kind === 3) s += d(100, 55, 0) + d(92, 50, 0) + d(110, 62, 1) + d(86, 30, 1) + d(120, 40, 0);
+    return s + '</svg>';
+  }
+  var TUT = [
+    { title: C.t('ckTutTitle0'), text: C.t('ckTutText0'), art: tArt(0) },
+    { title: C.t('ckTutTitle1'), text: C.t('ckTutText1'), art: tArt(1) },
+    { title: C.t('ckTutTitle2'), text: C.t('ckTutText2'), art: tArt(2) },
+    { title: C.t('ckTutTitle3'), text: C.t('ckTutText3'), art: tArt(3) }
+  ];
+
+  /* -------------------------------------------------------------- start */
+
+  var saved = ctx.loadSave();
+  if (dailyDate) {
+    if (!(saved && saved.g && saved.g.daily === dailyDate && restore(saved))) newGame({ daily: dailyDate });
+    if (C.stats.dailyDone('crokinole', dailyDate)) {
+      var rec = C.stats.dailyOf(dailyDate).crokinole;
+      C.ui.toast({ icon: 'check', title: C.t('dailyDone'), sub: rec && rec.label });
+    }
+  } else if (!(saved && saved.g && !saved.g.daily && restore(saved))) {
+    newGame({ mode: prefs.mode, level: prefs.level });
+  }
+  ctx.tutorialIfNew(TUT);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { if (G) draw(); });
+})();
+</script>
+</body>
+</html>
