@@ -54,8 +54,11 @@ function CrokinoleEngineFactory(Cue) {
 
   // the board (real proportions: a 26 inch playing surface, rings at 4, 8 and 12 inches)
   var R_EDGE = 130, R5 = 120, R10 = 80, R15 = 40, R_HOLE = 6.9, RD = 6.25, RP = 2.5;
-  // a disc drops into the 20 when its centre comes this near the middle, slower than HOLE_VMAX
-  var HOLE_CAP = 4.2, HOLE_VMAX = 260;
+  // the painted lines have width: a disc touching any of the paint touches the line
+  var LW5 = 1.4, LW10 = 0.8, LW15 = 0.8;
+  // a crawling disc drops into the 20 when its centre comes HOLE_CAP from the middle; the
+  // faster it goes the nearer dead centre it must pass, and from HOLE_VMAX up it skims over
+  var HOLE_CAP = 4.2, HOLE_VMAX = 90;
   // pegs are rubber: they give back less than a disc does
   var PEG_E = 0.55, PEG_SLIDE = 0.96;
   var DISCS = 12, TARGET = 100, MAX_ROUNDS = 20;
@@ -63,9 +66,13 @@ function CrokinoleEngineFactory(Cue) {
   // stays ARC_IN either side of it so the whole disc is inside the quarter
   var HOME = [Math.PI / 2, -Math.PI / 2];
   var ARC_IN = Math.PI / 4 - Math.asin(RD / R5);
-  var T = Cue.walls({ segs: [], length: 2 * R_EDGE, width: 2 * R_EDGE, radius: RD, ball: 0.92, rollA: 60, rollB: 1.0, minSpeed: 4, maxSpeed: 520 });
-  // a pull this long (board units) is a full shot
-  var PULL = 60;
+  var T = Cue.walls({ segs: [], length: 2 * R_EDGE, width: 2 * R_EDGE, radius: RD, ball: 0.92, rollA: 55, rollB: 0.15, minSpeed: 4, maxSpeed: 900 });
+  // a pull this long (board units) is a full shot; the power climbs gently over the first
+  // part of the pull (every normal shot) and steeply over the last (the smash)
+  var PULL = 100, CURVE_LIN = 0.29, CURVE_EXP = 11;
+  // every shot, the bot's too, leaves the hand a little off: aim (radians) and power, as
+  // standard deviations of a bell curve
+  var WOBBLE_AIM = 0.008, WOBBLE_POW = 0.025;
   var PEGS = [];
   for (var pi = 0; pi < 8; pi++) PEGS.push({ x: Math.cos(pi * Math.PI / 4) * R15, y: Math.sin(pi * Math.PI / 4) * R15 });
 
@@ -113,7 +120,23 @@ function CrokinoleEngineFactory(Cue) {
     return u;
   }
 
-  function powerOf(pull) { return Math.max(0, Math.min(1, pull / PULL)); }
+  // q: how far back the finger is, 0..1 of PULL; power: what cue.js is given, 0..1
+  function curve(q) { q = Math.max(0, Math.min(1, q)); return CURVE_LIN * q + (1 - CURVE_LIN) * Math.pow(q, CURVE_EXP); }
+  function qOf(power) { var lo = 0, hi = 1; for (var i = 0; i < 30; i++) { var mid = (lo + hi) / 2; if (curve(mid) < power) lo = mid; else hi = mid; } return hi; }
+  function pullOf(pull) { return Math.max(0, Math.min(1, pull / PULL)); }
+  function powerOf(pull) { return curve(pullOf(pull)); }
+  // A pull let go here shoots nothing: too short, or aimed out over the shooter's own edge
+  // (the finger pushed back in past the disc), so a player can change their mind
+  var CANCEL_Q = 0.06, CANCEL_OUT = 0.2;
+  function cancels(t, u, angle, q) {
+    var p = at(t, u);
+    return q < CANCEL_Q || (Math.cos(angle) * p.x + Math.sin(angle) * p.y) / R5 > CANCEL_OUT;
+  }
+  function bell(rnd) { return (rnd() + rnd() + rnd() - 1.5) * 2; }
+  // the shot as it leaves the hand
+  function wobble(angle, power, rnd) {
+    return { angle: angle + bell(rnd) * WOBBLE_AIM, power: Math.max(0.01, Math.min(1, power * (1 + bell(rnd) * WOBBLE_POW))) };
+  }
   // A finger that grabbed the disc on u has moved (dx, dy) board units: is it sliding the
   // disc along the line or pulling it back to shoot? Every useful shot goes inward, so its
   // pull takes the finger OUT past the line; a slide keeps the finger on the line, drifting a
@@ -151,6 +174,21 @@ function CrokinoleEngineFactory(Cue) {
     Cue.tick(s);
     var B = s.balls, i, j, b, k, more = false;
     s.stepDrops = []; s.stepOut = []; s.stepPegs = 0;
+    // contacts first, before the hole or the ditch can take a disc off: a disc that hits
+    // theirs and drops in the same step has still hit. cue.js leaves two discs that met exactly
+    // touching, so a touching pair with
+    // one of them moving met in this step; the touched set spreads along the chain
+    for (i = 0; i < B.length; i++) {
+      b = B[i];
+      if (!b.inPlay) continue;
+      for (j = i + 1; j < B.length; j++) {
+        var o = B[j];
+        if (!o.inPlay || (s.touched[b.id] && s.touched[o.id]) || (!s.touched[b.id] && !s.touched[o.id])) continue;
+        if (b.vx === 0 && b.vy === 0 && o.vx === 0 && o.vy === 0) continue;
+        var ex = o.x - b.x, ey = o.y - b.y, lim = 2 * RD + 0.08;
+        if (ex * ex + ey * ey <= lim * lim) { s.touched[b.id] = true; s.touched[o.id] = true; }
+      }
+    }
     for (i = 0; i < B.length; i++) {
       b = B[i];
       if (!b.inPlay) continue;
@@ -173,22 +211,10 @@ function CrokinoleEngineFactory(Cue) {
         s.out.push(b.id); s.stepOut.push({ id: b.id, x: b.x, y: b.y });
         continue;
       }
-      if (d2 < HOLE_CAP * HOLE_CAP && Math.sqrt(b.vx * b.vx + b.vy * b.vy) < HOLE_VMAX) {
+      var cap = HOLE_CAP * (1 - Math.sqrt(b.vx * b.vx + b.vy * b.vy) / HOLE_VMAX);
+      if (cap > 0 && d2 < cap * cap) {
         b.inPlay = false; b.vx = 0; b.vy = 0;
         s.drops.push(b.id); s.stepDrops.push({ id: b.id, x: b.x, y: b.y });
-      }
-    }
-    // contacts: cue.js leaves two discs that met exactly touching, so a touching pair with
-    // one of them moving met in this step; the touched set spreads along the chain
-    for (i = 0; i < B.length; i++) {
-      b = B[i];
-      if (!b.inPlay) continue;
-      for (j = i + 1; j < B.length; j++) {
-        var o = B[j];
-        if (!o.inPlay || (s.touched[b.id] && s.touched[o.id]) || (!s.touched[b.id] && !s.touched[o.id])) continue;
-        if (b.vx === 0 && b.vy === 0 && o.vx === 0 && o.vy === 0) continue;
-        var ex = o.x - b.x, ey = o.y - b.y, lim = 2 * RD + 0.08;
-        if (ex * ex + ey * ey <= lim * lim) { s.touched[b.id] = true; s.touched[o.id] = true; }
       }
     }
     for (i = 0; i < B.length; i++) if (B[i].inPlay && (B[i].vx !== 0 || B[i].vy !== 0)) more = true;
@@ -200,14 +226,17 @@ function CrokinoleEngineFactory(Cue) {
   function run(s) { while (step(s)) { /* the same steps the page animates */ } return s; }
 
   function dist(b) { return Math.sqrt(b.x * b.x + b.y * b.y); }
-  // A disc scores the ring it lies wholly inside; touching a line scores the lower ring
+  // A disc scores the ring it lies wholly inside; touching a line's paint scores the lower
+  // ring, and one touching the shooting line is out
   function zone(b) {
     var d = dist(b) + RD;
-    if (d <= R15) return 15;
-    if (d <= R10) return 10;
-    if (d <= R5) return 5;
+    if (d <= R15 - LW15 / 2) return 15;
+    if (d <= R10 - LW10 / 2) return 10;
+    if (d <= R5 - LW5 / 2) return 5;
     return 0;
   }
+  // on an open board the shot must reach the 15 line: touching its paint is enough
+  function reaches15(b) { return dist(b) - RD <= R15 + LW15 / 2; }
   // points on the board right now, 20s included
   function points(M) {
     var p = [M.tw[0] * 20, M.tw[1] * 20];
@@ -225,7 +254,7 @@ function CrokinoleEngineFactory(Cue) {
   //   it moved, and none of the shooter's 20s from that shot count
   // - on an empty board the shot disc must end in or touching the 15 ring (or drop in the 20)
   // - a disc in the 20 scores 20 for its side at once, whoever knocked it in
-  // - a disc resting wholly outside the shooting line comes off; one in the ditch is off
+  // - a disc resting on or outside the shooting line comes off; one in the ditch is off
   function settle(M, s) {
     var me = s.by, op = 1 - me, B = s.balls, i, b;
     var ev = { by: me, foul: false, short: false, twenties: [0, 0], lost: [], hitOpp: false, open: !s.oppAtStart, removed: 0 };
@@ -248,12 +277,12 @@ function CrokinoleEngineFactory(Cue) {
     } else if (!s.oppAtStart && !dropped[s.cid]) {
       for (i = 0; i < B.length; i++) {
         b = B[i];
-        if (b.id === s.cid && b.inPlay && dist(b) - RD > R15) { b.inPlay = false; gutterAt(M, b.id, b.x, b.y); ev.short = true; ev.removed++; }
+        if (b.id === s.cid && b.inPlay && !reaches15(b)) { b.inPlay = false; gutterAt(M, b.id, b.x, b.y); ev.short = true; ev.removed++; }
       }
     }
     for (i = 0; i < B.length; i++) {
       b = B[i];
-      if (b.inPlay && dist(b) - RD > R5) { b.inPlay = false; gutterAt(M, b.id, b.x, b.y); ev.removed++; }
+      if (b.inPlay && zone(b) === 0) { b.inPlay = false; gutterAt(M, b.id, b.x, b.y); ev.removed++; }
     }
     M.b = [];
     for (i = 0; i < B.length; i++) if (B[i].inPlay) M.b.push(disc(B[i].id, B[i].x, B[i].y));
@@ -364,7 +393,7 @@ function CrokinoleEngineFactory(Cue) {
     return v;
   }
   function noisy(c, lv, rnd) {
-    var g = function () { return (rnd() + rnd() + rnd() - 1.5) * 2; };
+    var g = function () { return bell(rnd); };
     return { u: c.u, angle: c.angle + g() * lv.aimSd, power: Math.max(0.08, Math.min(1, c.power * (1 + g() * lv.powSd))) };
   }
   // The bot's shot for the side on turn: every candidate is played to rest on a copy of the
@@ -420,7 +449,8 @@ function CrokinoleEngineFactory(Cue) {
 
   return {
     Cue: Cue, T: T, R_EDGE: R_EDGE, R5: R5, R10: R10, R15: R15, R_HOLE: R_HOLE, RD: RD, RP: RP, HOLE_CAP: HOLE_CAP, HOLE_VMAX: HOLE_VMAX,
-    PEGS: PEGS, HOME: HOME, ARC_IN: ARC_IN, PULL: PULL, DISCS: DISCS, TARGET: TARGET, MAX_ROUNDS: MAX_ROUNDS, LEVELS: LEVELS,
+    PEGS: PEGS, HOME: HOME, ARC_IN: ARC_IN, PULL: PULL, LW5: LW5, LW10: LW10, LW15: LW15,
+    curve: curve, qOf: qOf, cancels: cancels, CANCEL_Q: CANCEL_Q, pullOf: pullOf, wobble: wobble, reaches15: reaches15, WOBBLE_AIM: WOBBLE_AIM, WOBBLE_POW: WOBBLE_POW, DISCS: DISCS, TARGET: TARGET, MAX_ROUNDS: MAX_ROUNDS, LEVELS: LEVELS,
     at: at, uOf: uOf, board: board, sideOf: sideOf, onBoard: onBoard, canPlace: canPlace, freeU: freeU, powerOf: powerOf,
     gesture: gesture, GESTURE_OUT: GESTURE_OUT, GESTURE_ALONG: GESTURE_ALONG, GESTURE_STEEP: GESTURE_STEEP,
     shoot: shoot, step: step, run: run, zone: zone, points: points, settle: settle, roundDone: roundDone, endRound: endRound,
@@ -458,7 +488,7 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
         ckTwenty: 'بیست! مستقیم توی سوراخ.', ckTwentyOp: 'بیستِ حریف.', ckOff: '{n} مهره از صفحه رفت.', ckBlocked: 'جای مهره پر است؛ کمی جابه‌جایش کن.',
         ckRoundOver: 'پایان دور {n}', ckOnBoardPts: 'روی صفحه', ckTwenties: 'بیست‌ها', ckRoundPts: 'امتیاز دور', ckGamePts: 'جمع بازی', ckRoundWin: '{n} {p} امتیاز می‌گیرد.', ckRoundTie: 'مساوی؛ کسی امتیاز نمی‌گیرد.',
         ckNext: 'دور بعد', ckRounds: 'دورها', ckPoints: 'امتیاز', ckDaily: 'کروکینول روزانه',
-        ckKMove: 'جابه‌جایی مهره (با Shift آرام‌تر)', ckKAim: 'چرخاندن جهت (با Shift آرام‌تر)', ckKPower: 'قدرت ضربه', ckKShoot: 'ضربه',
+        ckKMove: 'جابه‌جایی مهره (با Shift آرام‌تر)', ckKAim: 'چرخاندن جهت (با Shift آرام‌تر)', ckKPower: 'قدرت ضربه', ckKShoot: 'ضربه', ckCancel: 'رها کن تا ضربه لغو شود، بعد مهره را جای دیگری ببر.', ckAimFull: 'خط نشانه‌ی کامل', ckAimFullSub: 'تا اولین برخورد و جهت مهره‌ی خورده را نشان می‌دهد. خاموش: خطی کوتاه که با قدرت بلند می‌شود.',
         ckRules: 'صفحه را از بالا می‌بینی. هر نفر ۱۲ مهره دارد و به نوبت از ربع خودش روی خط بیرونی ضربه می‌زند: مهره را روی خط جابه‌جا کن، بعد از آن عقب بکش و رها کن؛ هرچه بیشتر بکشی ضربه محکم‌تر است. اگر مهره‌ای از حریف روی صفحه باشد، ضربه‌ات باید به یکی از آن‌ها بخورد، مستقیم یا از راه مهره‌های دیگر؛ وگرنه مهره‌ات و هر مهره‌ی خودی که تکان داد برداشته می‌شود. اگر صفحه از مهره‌ی حریف خالی باشد، مهره‌ات باید به حلقه‌ی ۱۵ برسد. مهره‌ای که در سوراخ وسط بیفتد همان لحظه ۲۰ امتیاز برای صاحبش دارد. مهره‌ای که بیرون از خط شلیک بماند یا به گودال بیفتد برداشته می‌شود. وقتی همه‌ی مهره‌ها زده شد، مهره‌ها بر اساس حلقه امتیاز می‌گیرند (۱۵، ۱۰، ۵؛ مهره‌ی روی خط امتیاز حلقه‌ی کمتر را دارد) و فقط برنده‌ی دور تفاضل را می‌گیرد. هر کس زودتر به ۱۰۰ برسد می‌برد.',
         ckTutTitle0: 'ضربه', ckTutText0: 'مهره را روی ربع خودت از خط بیرونی جابه‌جا کن. بعد انگشتت را رویش بگذار، عقب بکش و رها کن.',
         ckTutTitle1: 'امتیاز', ckTutText1: 'هرچه به وسط نزدیک‌تر، امتیاز بیشتر: ۵، ۱۰، ۱۵. سوراخ وسط ۲۰ است. میخ‌ها دور حلقه‌ی ۱۵ ایستاده‌اند.',
@@ -474,8 +504,8 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
         ckTwenty: 'Twenty! Straight in the hole.', ckTwentyOp: 'A twenty for the other side.', ckOff: '{n} off the board.', ckBlocked: 'Something is in the way; slide the disc a little.',
         ckRoundOver: 'End of round {n}', ckOnBoardPts: 'On the board', ckTwenties: 'Twenties', ckRoundPts: 'Round', ckGamePts: 'Game', ckRoundWin: '{n} scores {p}.', ckRoundTie: 'A tie; nobody scores.',
         ckNext: 'Next round', ckRounds: 'Rounds', ckPoints: 'Points', ckDaily: 'Daily Crokinole',
-        ckKMove: 'Slide the disc (finer with Shift)', ckKAim: 'Turn the aim (finer with Shift)', ckKPower: 'Power', ckKShoot: 'Shoot',
-        ckRules: 'You see the board from above. Each side has 12 discs and you take turns shooting them from your own quarter of the outer line: slide the disc along the line, then pull back from it and let go; the farther you pull, the harder the shot. If any of the other side\'s discs is on the board, your shot must touch one, directly or through other discs, or your disc comes off along with every disc of yours it moved. If none of theirs is on the board, your disc must reach the 15 ring or it comes off. A disc that drops into the hole in the middle scores 20 for its owner straight away. A disc left outside the shooting line, or in the ditch, comes off. When every disc is shot, discs score by ring (15, 10, 5; one on a line scores the lower ring) and only the round\'s winner scores, the difference. First to 100 wins.',
+        ckKMove: 'Slide the disc (finer with Shift)', ckKAim: 'Turn the aim (finer with Shift)', ckKPower: 'Power', ckKShoot: 'Shoot', ckCancel: 'Let go to cancel the shot, then slide the disc somewhere else.', ckAimFull: 'Full aim line', ckAimFullSub: 'Shows the first thing your shot meets and where a hit disc goes. Off: a short line that grows with the power.',
+        ckRules: 'You see the board from above. Each side has 12 discs and you take turns shooting them from your own quarter of the outer line: slide the disc along the line, then pull back from it and let go; the farther you pull, the harder the shot; bring your finger back onto the disc, or aim off your own edge, and let go to cancel. If any of the other side\'s discs is on the board, your shot must touch one, directly or through other discs, or your disc comes off along with every disc of yours it moved. If none of theirs is on the board, your disc must reach the 15 ring or it comes off. A disc that drops into the hole in the middle scores 20 for its owner straight away. A disc left outside the shooting line, or in the ditch, comes off. When every disc is shot, discs score by ring (15, 10, 5; one on a line scores the lower ring) and only the round\'s winner scores, the difference. First to 100 wins.',
         ckTutTitle0: 'The shot', ckTutText0: 'Slide your disc along your quarter of the outer line. Then put your finger on it, pull back and let go.',
         ckTutTitle1: 'Scoring', ckTutText1: 'The nearer the middle, the more it scores: 5, 10, 15. The hole is 20. Eight pegs guard the 15 ring.',
         ckTutTitle2: 'Hit theirs', ckTutText2: 'If their discs are on the board, your shot must hit one or yours comes off. Knocking theirs off is the best shot there is.',
@@ -490,9 +520,10 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
   if (!prefs || typeof prefs !== 'object') prefs = {};
   if (prefs.mode !== 'bot' && prefs.mode !== 'people') prefs.mode = 'bot';
   if (LEVELS.indexOf(prefs.level) < 0) prefs.level = ctx.firstLevel('medium');
+  prefs.aimFull = prefs.aimFull === true;
 
   // G: the game. shot: the shot on the move. drag: a finger aiming or sliding the disc.
-  var G = null, shot = null, drag = null, kbAim = -Math.PI / 2, kbPower = 0.45, kbOn = false, botAim = null, botTimer = 0;
+  var G = null, shot = null, drag = null, kbAim = -Math.PI / 2, kbQ = 0.45, kbOn = false, trails = null, botAim = null, botTimer = 0;
   var raf = 0, last = 0, acc = 0, paused = false, ended = false, msg = '', lastHit = 0, lastPeg = 0, sinks = [], V = null, roundOpen = false, readHold = false;
 
   var cv = el('canvas', { class: 'ck-canvas', role: 'img', 'aria-label': C.t('ckBoard') });
@@ -518,7 +549,7 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
     reset();
   }
   function reset() {
-    shot = null; drag = null; botAim = null; clearTimeout(botTimer); ended = false; msg = ''; readHold = false; sinks = []; kbOn = false; roundOpen = false;
+    shot = null; drag = null; botAim = null; trails = null; clearTimeout(botTimer); ended = false; msg = ''; readHold = false; sinks = []; kbOn = false; roundOpen = false;
     placeWaiting(); render(); nextTurn();
   }
   function current() { return { mode: G.mode, level: G.level }; }
@@ -552,10 +583,15 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
     botAim = { u0: G.M.pos[G.M.turn], u: c.u, angle: c.angle, power: c.power, t0: performance.now() };
     kick();
   }
+  // every shot leaves the hand a little off, the bot's as well as a person's
   function shoot(u, angle, power) {
-    var s = E.shoot(G.M, u, angle, power);
+    var w = E.wobble(angle, power, G.daily ? botRnd() : Math.random);
+    var s = E.shoot(G.M, u, w.angle, w.power);
     if (!s) { msg = C.t('ckBlocked'); C.feedback('bad'); renderStatus(); kick(); return; }
     shot = s; drag = null; botAim = null; last = 0; acc = 0;
+    // tracers: where every disc went, kept on the board until the next shot
+    trails = { side: s.side, cid: s.cid, paths: {} };
+    s.balls.forEach(function (b) { if (b.inPlay) trails.paths[b.id] = [[b.x, b.y]]; });
     C.audio.sfx('shoot');
     renderStatus(); kick();
   }
@@ -599,6 +635,8 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
         acc -= Cue.DT;
         more = E.step(shot);
         hits += shot.hits; pegs += shot.stepPegs;
+        if (shot.ticks % 3 === 0 || !more) trace(shot);
+        for (var o = 0; o < shot.stepOut.length; o++) addPt(shot.stepOut[o].id, shot.stepOut[o].x, shot.stepOut[o].y);
         for (var i = 0; i < shot.stepDrops.length; i++) {
           var d = shot.stepDrops[i];
           sinks.push({ id: d.id, x: d.x, y: d.y, t0: now, side: E.sideOf(G.M, d.id) });
@@ -621,6 +659,16 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
     if (shot || botAim || sinks.length || humanTurn()) kick();
   }
   function kick() { if (!raf) raf = requestAnimationFrame(frame); }
+  function addPt(id, x, y) {
+    var P = trails && trails.paths[id];
+    if (!P) return;
+    var l = P[P.length - 1];
+    if (Math.abs(l[0] - x) + Math.abs(l[1] - y) > 0.6) P.push([x, y]);
+  }
+  function trace(s) {
+    for (var i = 0; i < s.balls.length; i++) { var b = s.balls[i]; if (b.inPlay) addPt(b.id, b.x, b.y); }
+    for (var k = 0; k < s.stepDrops.length; k++) { addPt(s.stepDrops[k].id, s.stepDrops[k].x, s.stepDrops[k].y); addPt(s.stepDrops[k].id, 0, 0); }
+  }
 
   /* ------------------------------------------------------------ rounds */
 
@@ -697,6 +745,10 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
       body.innerHTML = '';
       body.appendChild(C.ui.segmented([{ value: 'bot', label: C.t('ckVsBot') }, { value: 'people', label: C.t('ckPeople') }], o.mode, function (v) { o.mode = v; rows(); }));
       if (o.mode === 'bot') body.appendChild(C.ui.segmented(LEVELS.map(function (l) { return { value: l, label: C.t(l) }; }), o.level, function (v) { o.level = v; }));
+      body.appendChild(el('div', { class: 'ch-item', style: { width: '100%' } }, [
+        el('div', { class: 'ch-item__label' }, [el('div', { text: C.t('ckAimFull') }), el('div', { class: 'ch-xs ch-dim', text: C.t('ckAimFullSub') })]),
+        C.ui.switch(prefs.aimFull, function (v) { prefs.aimFull = !!v; ctx.store.set('prefs', prefs); kick(); })
+      ]));
       if (G && !ended && G.M.shots > 0) body.appendChild(el('p', { class: 'ch-xs ch-dim', text: C.t('resetWarn') }));
     }
     rows();
@@ -733,6 +785,7 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
     dark = darkTheme();
     paintBoard(g, G.M.turn, !G.M.over && !ended && !shot);
     paintGutter(g, G.M.gutter);
+    paintTrails(g);
     paintSinks(g, now);
     paintDiscs(g, shot ? shot.balls : G.M.b, shot ? shot.side : G.M.side);
     if (!shot && !ended && !G.M.over && !roundOpen) paintWaiting(g, now);
@@ -763,7 +816,7 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
     }
     g.restore();
     var ink = dk ? '#B79B6C' : '#3B2614';
-    ring(g, E.R5, 1.4, ink); ring(g, E.R10, 0.8, ink); ring(g, E.R15, 0.8, ink);
+    ring(g, E.R5, E.LW5, ink); ring(g, E.R10, E.LW10, ink); ring(g, E.R15, E.LW15, ink);
     // the four quarter lines across the 5 zone
     g.strokeStyle = ink; g.lineWidth = 0.8; g.beginPath();
     for (var q = 0; q < 4; q++) {
@@ -826,34 +879,72 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
       g.beginPath(); g.arc(p.x, p.y, E.RD + 3, 0, Math.PI * 2); g.stroke();
     }
   }
-  // The shot to come: a dotted path to the first disc or peg it meets, the disc's ghost
-  // there and the way a hit disc will go; the colour says how hard
-  function guide(g, angle, power, finger) {
-    var st = waiting(), hit = E.ray(G.M, st.x, st.y, angle);
-    var col = power > 0.8 ? '#D9480F' : (power > 0.45 ? '#B7791F' : (darkTheme() ? '#E6D3AE' : '#3B2614'));
+  // Paths of the last shot, faint, in each disc's colour; the shot disc's a little stronger
+  function paintTrails(g) {
+    if (!trails) return;
+    g.lineCap = 'round'; g.lineJoin = 'round';
+    for (var id in trails.paths) {
+      var P = trails.paths[id];
+      if (P.length < 2) continue;
+      var t = trails.side[id], me = +id === trails.cid;
+      g.strokeStyle = t === 1 ? (dark ? 'rgba(240,225,200,.45)' : 'rgba(30,26,24,.42)') : 'rgba(178,48,42,' + (dark ? 0.6 : 0.5) + ')';
+      g.lineWidth = me ? 1.3 : 0.9; g.setLineDash(me ? [] : [2, 1.6]);
+      g.beginPath(); g.moveTo(P[0][0], P[0][1]);
+      for (var i = 1; i < P.length; i++) g.lineTo(P[i][0], P[i][1]);
+      g.stroke();
+    }
+    g.setLineDash([]); g.lineCap = 'butt'; g.lineJoin = 'miter';
+  }
+  // The shot to come. q is how far back the pull is (0..1): it sets the line's colour and
+  // thickness, and the short line's length. Full: a dotted path to the first disc or peg it
+  // meets, the disc's ghost there and the way a hit disc will go. Short: a line that grows
+  // with the pull and fades out, well short of where the disc will stop.
+  function guide(g, angle, q, finger, full) {
+    var st = waiting(), dk = darkTheme();
+    var col = q > 0.7 ? '217,72,15' : (q > 0.45 ? '183,121,31' : (dk ? '230,211,174' : '59,38,20'));
+    var wid = 1 + q * 1.6, ca = Math.cos(angle), sa = Math.sin(angle);
     if (finger) {
-      g.strokeStyle = 'rgba(59,38,20,.35)'; g.lineWidth = 0.8; g.setLineDash([1.6, 2]);
+      g.strokeStyle = dk ? 'rgba(230,211,174,.35)' : 'rgba(59,38,20,.35)'; g.lineWidth = 0.8; g.setLineDash([1.6, 2]);
       g.beginPath(); g.moveTo(st.x, st.y); g.lineTo(finger.x, finger.y); g.stroke();
+      g.setLineDash([]);
     }
-    g.strokeStyle = col; g.lineWidth = 1.1; g.setLineDash([2.8, 2.4]);
-    g.beginPath(); g.moveTo(st.x, st.y); g.lineTo(hit.x, hit.y); g.stroke();
-    g.setLineDash([]);
-    if (hit.id !== null || hit.peg) {
-      g.strokeStyle = col; g.lineWidth = 0.8; g.beginPath(); g.arc(hit.x, hit.y, E.RD, 0, Math.PI * 2); g.stroke();
-      if (hit.id !== null) {
-        var c = null; for (var i = 0; i < G.M.b.length; i++) if (G.M.b[i].id === hit.id) c = G.M.b[i];
-        if (c) { g.lineWidth = 1.2; g.beginPath(); g.moveTo(c.x, c.y); g.lineTo(c.x + Math.cos(hit.obj) * 24, c.y + Math.sin(hit.obj) * 24); g.stroke(); }
+    if (full) {
+      var hit = E.ray(G.M, st.x, st.y, angle);
+      g.strokeStyle = 'rgb(' + col + ')'; g.lineWidth = wid; g.setLineDash([2.8, 2.4]);
+      g.beginPath(); g.moveTo(st.x + ca * E.RD, st.y + sa * E.RD); g.lineTo(hit.x, hit.y); g.stroke();
+      g.setLineDash([]);
+      if (hit.id !== null || hit.peg) {
+        g.lineWidth = 0.8; g.beginPath(); g.arc(hit.x, hit.y, E.RD, 0, Math.PI * 2); g.stroke();
+        if (hit.id !== null) {
+          var c = null; for (var i = 0; i < G.M.b.length; i++) if (G.M.b[i].id === hit.id) c = G.M.b[i];
+          if (c) { g.lineWidth = 1.2; g.beginPath(); g.moveTo(c.x, c.y); g.lineTo(c.x + Math.cos(hit.obj) * 24, c.y + Math.sin(hit.obj) * 24); g.stroke(); }
+        }
       }
+      return;
     }
-    g.strokeStyle = col; g.lineWidth = 1.8; g.lineCap = 'round';
-    g.beginPath(); g.arc(st.x, st.y, E.RD + 3.2, angle + Math.PI - power * Math.PI, angle + Math.PI + power * Math.PI); g.stroke();
+    var x0 = st.x + ca * (E.RD + 1), y0 = st.y + sa * (E.RD + 1), len = 8 + q * 42;
+    var x1 = x0 + ca * len, y1 = y0 + sa * len;
+    var gr = g.createLinearGradient(x0, y0, x1, y1);
+    gr.addColorStop(0, 'rgba(' + col + ',.95)'); gr.addColorStop(0.55, 'rgba(' + col + ',.6)'); gr.addColorStop(1, 'rgba(' + col + ',0)');
+    g.strokeStyle = gr; g.lineWidth = wid; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke();
+    g.lineCap = 'butt';
+  }
+  // letting go now shoots nothing: a cross on the disc
+  function cancelMark(g) {
+    var st = waiting(), r = E.RD + 3.4, h = r * 0.55;
+    g.strokeStyle = 'rgba(210,59,59,.9)'; g.lineWidth = 1.4; g.lineCap = 'round';
+    g.beginPath(); g.arc(st.x, st.y, r, 0, Math.PI * 2); g.stroke();
+    g.beginPath(); g.moveTo(st.x - h, st.y - h); g.lineTo(st.x + h, st.y + h); g.moveTo(st.x + h, st.y - h); g.lineTo(st.x - h, st.y + h); g.stroke();
     g.lineCap = 'butt';
   }
   function paintAim(g, now) {
     if (shot) return;
-    if (drag && drag.mode === 'aim' && drag.power > 0) guide(g, drag.angle, drag.power, drag.p);
-    else if (botAim && now - botAim.t0 > 450) guide(g, botAim.angle, botAim.power * Math.min(1, (now - botAim.t0 - 450) / 400), null);
-    else if (kbOn && humanTurn()) guide(g, kbAim, kbPower, null);
+    if (drag && drag.mode === 'aim' && E.cancels(G.M.turn, G.M.pos[G.M.turn], drag.angle, drag.q)) cancelMark(g);
+    else if (drag && drag.mode === 'aim') guide(g, drag.angle, drag.q, drag.p, prefs.aimFull);
+    // the bot's shot always shows in full, so you see what it is going for
+    else if (botAim && now - botAim.t0 > 450) guide(g, botAim.angle, E.qOf(botAim.power) * Math.min(1, (now - botAim.t0 - 450) / 400), null, true);
+    else if (kbOn && humanTurn()) guide(g, kbAim, kbQ, null, prefs.aimFull);
   }
   function cardPaint() {
     var B = G.M.b.map(function (b) { return { id: b.id, x: b.x, y: b.y, inPlay: true }; }), side = G.M.side, gut = G.M.gutter.slice();
@@ -914,7 +1005,7 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
     if (!humanTurn() || drag) return;
     var p = worldPt(e), st = waiting(), t = G.M.turn, reach = Math.max(E.RD * 2.2, 26 / ((V && V.k) || 1.4));
     var r = Math.hypot(p.x, p.y), off = Math.abs(Math.atan2(Math.sin(Math.atan2(p.y, p.x) - E.HOME[t]), Math.cos(Math.atan2(p.y, p.x) - E.HOME[t])));
-    if (Math.hypot(st.x - p.x, st.y - p.y) <= reach) drag = { pid: e.pointerId, mode: 'pick', p0: p, p: p, angle: 0, power: 0 };
+    if (Math.hypot(st.x - p.x, st.y - p.y) <= reach) drag = { pid: e.pointerId, mode: 'pick', p0: p, p: p, angle: 0, q: 0 };
     else if (Math.abs(r - E.R5) < 18 && off < Math.PI / 4 + 0.08) { drag = { pid: e.pointerId, mode: 'slide' }; G.M.pos[t] = E.uOf(t, p.x, p.y); }
     else return;
     e.preventDefault();
@@ -932,14 +1023,17 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
       if (!g) return;
       drag.mode = g;
     }
+    var wasOff = drag.mode === 'aim' && E.cancels(t, G.M.pos[t], drag.angle, drag.q);
     if (drag.mode === 'slide') G.M.pos[t] = E.uOf(t, p.x, p.y);
-    else { var st = waiting(), dx = st.x - p.x, dy = st.y - p.y; drag.p = p; drag.angle = Math.atan2(dy, dx); drag.power = E.powerOf(Math.hypot(dx, dy) - E.RD * 0.5); }
+    else { var st = waiting(), dx = st.x - p.x, dy = st.y - p.y; drag.p = p; drag.angle = Math.atan2(dy, dx); drag.q = E.pullOf(Math.hypot(dx, dy) - E.RD * 0.5); }
+    var isOff = drag.mode === 'aim' && E.cancels(t, G.M.pos[t], drag.angle, drag.q);
+    if (isOff !== wasOff) { if (isOff) status.textContent = C.t('ckCancel'); else renderStatus(); }
     kick();
   });
   function lift(e) {
     if (!drag || e.pointerId !== drag.pid) return;
     var d = drag; drag = null;
-    if (d.mode === 'aim' && e.type === 'pointerup' && d.power >= 0.05 && humanTurn()) shoot(G.M.pos[G.M.turn], d.angle, d.power);
+    if (d.mode === 'aim' && e.type === 'pointerup' && !E.cancels(G.M.turn, G.M.pos[G.M.turn], d.angle, d.q) && humanTurn()) shoot(G.M.pos[G.M.turn], d.angle, E.curve(d.q));
     else { renderStatus(); kick(); }
   }
   cv.addEventListener('pointerup', lift);
@@ -954,9 +1048,9 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
     else if (C.keyIs(e, 'd')) G.M.pos[t] = Math.max(-1, Math.min(1, G.M.pos[t] + step * dir));
     else if (e.key === 'ArrowLeft') kbAim -= e.shiftKey ? 0.005 : 0.03;
     else if (e.key === 'ArrowRight') kbAim += e.shiftKey ? 0.005 : 0.03;
-    else if (e.key === 'ArrowUp') kbPower = Math.min(1, kbPower + 0.03);
-    else if (e.key === 'ArrowDown') kbPower = Math.max(0.05, kbPower - 0.03);
-    else if (e.key === ' ' || e.key === 'Enter') { if (kbOn) shoot(G.M.pos[t], kbAim, kbPower); else kbOn = true; }
+    else if (e.key === 'ArrowUp') kbQ = Math.min(1, kbQ + (e.shiftKey ? 0.005 : 0.02));
+    else if (e.key === 'ArrowDown') kbQ = Math.max(0.05, kbQ - (e.shiftKey ? 0.005 : 0.02));
+    else if (e.key === ' ' || e.key === 'Enter') { if (kbOn) shoot(G.M.pos[t], kbAim, E.curve(kbQ)); else kbOn = true; }
     else used = false;
     if (used) { if (e.key !== ' ' && e.key !== 'Enter') kbOn = true; e.preventDefault(); kick(); }
   });

@@ -129,8 +129,37 @@ module.exports = function (T) {
 
     // Scoring: wholly inside a ring scores it; touching a line scores the lower ring
     const z = (r) => E.zone({ x: r, y: 0 });
-    ok(z(10) === 15 && z(E.R15 - E.RD) === 15 && z(E.R15 - E.RD + 0.5) === 10 && z(60) === 10 && z(E.R10 - E.RD + 0.5) === 5 && z(100) === 5 && z(E.R5 - E.RD + 0.5) === 0,
-      'a disc scores the ring it lies wholly inside, and one on a line scores the lower ring');
+    // (the painted lines have width: touching any of the paint is touching the line)
+    ok(z(10) === 15 && z(E.R15 - E.RD - E.LW15 / 2) === 15 && z(E.R15 - E.RD - E.LW15 / 2 + 0.1) === 10 && z(60) === 10 && z(E.R10 - E.RD - E.LW10 / 2 + 0.1) === 5 && z(100) === 5 && z(E.R5 - E.RD - E.LW5 / 2 + 0.1) === 0,
+      'a disc scores the ring it lies wholly inside, and one touching a line\'s paint scores the lower ring');
+    // on the open board, touching the 15 line's paint is enough, but only just
+    ok(E.reaches15({ x: E.R15 + E.RD + E.LW15 / 2 - 0.05, y: 0 }) && !E.reaches15({ x: E.R15 + E.RD + E.LW15 / 2 + 0.1, y: 0 }), 'on an open board a disc touching the paint of the 15 line has reached it');
+    // a disc resting ON the shooting line is out, not just one wholly outside it
+    M = only([[1, E.R5 - E.RD + 1, 0], [1].concat(along(40))]);
+    s = E.shoot(M, 0.5, toMid, 0.3);
+    E.run(s); ev = E.settle(M, s);
+    ok(M.b.every((b) => Math.hypot(b.x, b.y) + E.RD <= E.R5 - E.LW5 / 2) && M.gutter.some((g) => near(g.a, 0, 0.05)), 'a disc resting on the shooting line comes off');
+    // the 20 skims: a disc moving at medium speed crosses the hole's middle without dropping
+    M = only([[1, dx * (2 * E.RD + 6), dy * (2 * E.RD + 6)]]);
+    s = E.run(E.shoot(M, 0.5, toMid, E.powerFor(E.R5 + 100)));
+    ev = E.settle(M, s);
+    ok(ev.twenties[0] === 0 && ev.hitOpp, 'a firm shot rides over the hole to hit a disc beyond it, instead of dropping in');
+    // ... and one hanging over the hole's edge, hit square, leaves the shot disc on the hole: it drops, and the hit counts
+    M = only([[1, dx * (2 * E.RD + 1), dy * (2 * E.RD + 1)]]);
+    s = E.run(E.shoot(M, 0.5, toMid, E.powerFor(E.R5 + 100)));
+    ev = E.settle(M, s);
+    ok(ev.twenties[0] === 1 && ev.hitOpp && !ev.foul, 'hitting a disc and dropping into the 20 in the same moment is a fair hit and a 20');
+    // power: a gentle climb over most of the pull, a steep smash at the end
+    let mono = true; for (let q = 0; q < 1; q += 0.01) if (!(E.curve(q + 0.01) > E.curve(q))) mono = false;
+    ok(mono && E.curve(0) === 0 && near(E.curve(1), 1) && near(E.qOf(E.curve(0.37)), 0.37, 1e-4), 'the power climbs with the pull, all the way to full, and reads back');
+    ok(E.qOf(E.powerFor(E.R5)) < 0.55 && E.qOf(E.powerFor(E.R5 + E.R_EDGE)) < 0.75, 'a shot to the middle needs about half the pull, to the far ditch three quarters: the rest is smash');
+    // every shot wobbles a little, never much
+    const wr = lcg(7); let wMax = 0, pMax = 0;
+    for (let i = 0; i < 2000; i++) { const w = E.wobble(1, 0.5, wr); wMax = Math.max(wMax, Math.abs(w.angle - 1)); pMax = Math.max(pMax, Math.abs(w.power / 0.5 - 1)); }
+    ok(wMax > 0 && wMax <= 3 * E.WOBBLE_AIM + 1e-9 && pMax > 0 && pMax <= 3 * E.WOBBLE_POW + 1e-9, 'every shot leaves the hand a little off: under 1.5 degrees and 8 percent');
+    // cancelling: a pull back onto the disc, or one aimed out over your own edge, shoots nothing
+    ok(E.cancels(0, 0, -Math.PI / 2, 0.02) && E.cancels(0, 0, Math.PI / 2, 0.6) && !E.cancels(0, 0, -Math.PI / 2, 0.4) && !E.cancels(0, 0, -Math.PI / 2 + 1.2, 0.4),
+      'a pull let go on the disc, or aimed off your own edge, cancels; a cut shot across the board does not');
     // a disc left wholly outside the shooting line comes off
     // (theirs sits just past the line, short of the ditch; any shot settles the board)
     M = only([[1, E.R5 + E.RD + 2, 0], [1].concat(along(40))]);
