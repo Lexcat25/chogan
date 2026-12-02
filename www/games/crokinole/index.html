@@ -558,7 +558,7 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
   var status = el('div', { class: 'ck-status', role: 'status', 'aria-live': 'polite' });
   // TEMP playtest build tag, so a tester can tell they have the latest: bump PLAYTEST on each
   // push; the code after it is the commit Cloudflare built (version.js). Remove before the PR.
-  var PLAYTEST = 4;
+  var PLAYTEST = 5;
   var build = el('div', { class: 'ck-build', text: 'Playtest ' + PLAYTEST + ' · ' + (self.APP_BUILD ? String(self.APP_BUILD).slice(0, 7) : 'dev') });
   var wrap = el('div', { class: 'ck-wrap ch-split' }, [el('div', { class: 'ch-fit' }, [box]), el('div', { class: 'ch-side' }, [top, players, status, build])]);
 
@@ -896,8 +896,10 @@ if (typeof module !== 'undefined') module.exports = CrokinoleEngineFactory;
     g.fillStyle = look.ring; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
     g.fillStyle = look.fill; g.beginPath(); g.arc(x, y, r * 0.86, 0, Math.PI * 2); g.fill();
     g.strokeStyle = look.line; g.lineWidth = r * 0.1; g.beginPath(); g.arc(x, y, r * 0.55, 0, Math.PI * 2); g.stroke();
-    // a black disc on the dark walnut board needs a light rim to be seen at all
-    if (look === DISC[1] && dark) { g.strokeStyle = 'rgba(255,240,220,.55)'; g.lineWidth = 0.7; g.beginPath(); g.arc(x, y, r + 0.2, 0, Math.PI * 2); g.stroke(); }
+    // on the dark walnut board both colours get a light rim, drawn just INSIDE the edge so the
+    // disc keeps its true size: outside it, black discs looked a size bigger than red ones,
+    // whose dark-red ring melted into the board
+    if (dark) { g.strokeStyle = look === DISC[1] ? 'rgba(255,240,220,.55)' : 'rgba(255,180,170,.6)'; g.lineWidth = 0.7; g.beginPath(); g.arc(x, y, r - 0.35, 0, Math.PI * 2); g.stroke(); }
     g.globalAlpha = 1;
   }
   function paintDiscs(g, B, side) {
